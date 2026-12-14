@@ -8,6 +8,7 @@ K.spear_id = "netherite_spear"
 K.lunge_speed = 0.1
 K.lunge_locked = false
 K.lunge_debounce = false
+K.cobwebLocked = false
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -72,6 +73,8 @@ local Cfg = {
     ShieldBreaker       = false,
     AutoTotem           = false,
     AutoCobweb          = false,
+    AntiKB              = false,
+    XbowAntiKB          = true,
     SmartGapple         = false,
     AutoPearl           = false,
     KillAura            = false,
@@ -303,6 +306,15 @@ local function queueMaceSmash(target)
     local effFall = Cfg.MaceFallSpoof and math.max(state.fallDistance, Cfg.MaceSpoofHeight) or state.fallDistance
     local maceSlot = getBestMaceSlot(effFall)
     if not maceSlot then return false end
+    -- stun slam: a shielding target takes an axe hit first, the mace follows about 0.1s later
+    local followUp = false
+    if K.slam then
+        if os.clock() < K.slam.at and os.clock() - K.slam.started < 1 then return false end
+        K.slam = nil
+        followUp = true
+    elseif K.stunSlamStart(target) then
+        return true
+    end
     local origSlot = Hands.inv.selected
     if Hands.using and Hands.using.kind == "shield" then pcall(Hands.stopUsing, false) end
     if maceSlot ~= origSlot then
@@ -311,7 +323,7 @@ local function queueMaceSmash(target)
             pendingRestoreSlot = getBestSwordSlot() or origSlot
             pendingRestoreTick = Controller.tickCount + 1
         end
-        if not Cfg.Mace1TickSwap then return true end
+        if not Cfg.Mace1TickSwap and not followUp then return true end
     end
     if Cfg.MaceFallSpoof then
         state.fallDistance = math.max(state.fallDistance, Cfg.MaceSpoofHeight)
@@ -381,6 +393,37 @@ local function getShieldBreakSlot()
         local def = Items.def(it)
         return def and def.disablesShield == true
     end))
+end
+
+-- Stun slam | called from queueMaceSmash, so it covers AutoMace and the Ely chain and has no setting of its own
+K.STUN_GAP = 0.1
+K.slam = nil
+
+function K.stunSlamStart(target)
+    if not target or not target.model or not u116_queue then return false end
+    if target.model:GetAttribute("Using") ~= "shield" then return false end
+    if (K.shieldLock[target.id] or 0) > Controller.tickCount then return false end
+    local axeSlot = getShieldBreakSlot()
+    local eye = Controller.eye()
+    if not axeSlot or not eye then return false end
+    local _, aimYaw, aimPitch = getBestAimPointAndAngles(eye, target)
+    if Hands.using and Hands.using.kind == "shield" then pcall(Hands.stopUsing, false) end
+    if Hands.inv.selected ~= axeSlot then u116_queue.select = axeSlot end
+    if savedYaw == nil then
+        savedYaw = Controller.yaw
+        savedPitch = Controller.pitch
+    end
+    Controller.yaw = aimYaw
+    Controller.pitch = aimPitch
+    u116_queue.attacks = 1
+    if u224_targets then
+        table.clear(u224_targets)
+        table.insert(u224_targets, {look = Controller.look(), target = target})
+    end
+    K.lastShieldHitTick = Controller.tickCount
+    K.shieldLock[target.id] = Controller.tickCount + K.SHIELD_RELOCK_TICKS
+    K.slam = {at = os.clock() + K.STUN_GAP, started = os.clock()}
+    return true
 end
 
 local function onShieldTick(state)
@@ -637,6 +680,13 @@ local function findSlot(itemId)
     return nil
 end
 
+-- "Wind Charge", "wind-charge" and "wind_charge" all become wind_charge
+function K.normalizeItemId(text)
+    local id = tostring(text or ""):lower()
+    id = id:gsub("^%s+", ""):gsub("%s+$", ""):gsub("[%s%-]+", "_")
+    return id
+end
+
 local function doLunge()
     if K.lunge_debounce or not isAlive() then return end
     K.lunge_debounce = true
@@ -650,6 +700,8 @@ local function doLunge()
             task.wait(K.lunge_speed)
             Hands.select(windSlot)
         end)
+    elseif K.notifyFn then
+        K.notifyFn("Lunge", "Hotbar needs " .. K.windcharge_id .. " and " .. K.spear_id)
     end
     K.lunge_debounce = false
 end
@@ -1118,6 +1170,7 @@ local function notify(title, content)
         WindUI:Notify({Title = title, Content = content, Duration = 3, Icon = "info"})
     end)
 end
+K.notifyFn = notify
 
 if Config.NO_MACE == true then
     notify("ManeClient", "Maces are disabled on this place")
@@ -1177,6 +1230,11 @@ local function toggleElytraChain()
         startElytraChain()
     end
 end
+
+local MainTab = Window:Tab({
+    Title = "Main",
+    Icon = "star",
+})
 
 local CombatTab = Window:Tab({
     Title = "Combat",
@@ -1304,6 +1362,18 @@ CombatTab:Button({
     end,
 })
 
+local lungeEquipInput = CombatTab:Input({
+    Title = "Lunge Equip Item",
+    Desc = "Item selected after the lunge hit. Default: wind_charge.",
+    Placeholder = "wind_charge",
+    Value = K.windcharge_id,
+    Callback = function(text)
+        local id = K.normalizeItemId(text)
+        if id == "" then id = "wind_charge" end
+        K.windcharge_id = id
+    end,
+})
+
 -- AUTO MACE SECTION
 CombatTab:Section({ Title = "Auto Mace" })
 
@@ -1323,15 +1393,6 @@ CombatTab:Toggle({
     Callback = function(val)
         if elyGui then elyGui.Enabled = val end
         if not val then stopElytraChain() end
-    end,
-})
-
-CombatTab:Toggle({
-    Title = "Xbow Cart Button",
-    Desc = "Shows the floating XBOW CART button.",
-    Default = false,
-    Callback = function(val)
-        if xbowGui then xbowGui.Enabled = val end
     end,
 })
 
@@ -1377,6 +1438,25 @@ SettingsTab:Toggle({
 
 SettingsTab:Section({ Title = "Xbow Cart" })
 
+SettingsTab:Slider({
+    Title = "Xbow Cart Step Delay",
+    Desc = "Ticks between rail, cart, fire and shot. 1 is fastest, raise it if a step misfires.",
+    Step = 1,
+    Value = {Min = 1, Max = 5, Default = 1},
+    Callback = function(val)
+        K.XBOW_STEP_TICKS = math.floor(val)
+    end,
+})
+
+SettingsTab:Toggle({
+    Title = "Anti-Knockback While Xbow Cart",
+    Desc = "Ignores knockback only for the length of an xbow cart run, without turning the global toggle on.",
+    Default = true,
+    Callback = function(val)
+        Cfg.XbowAntiKB = val
+    end,
+})
+
 SettingsTab:Toggle({
     Title = "Lock Button",
     Desc = "Pins the XBOW CART button so taps never drag it.",
@@ -1388,8 +1468,17 @@ SettingsTab:Toggle({
 
 SettingsTab:Section({ Title = "Mini Inventory" })
 
-SettingsTab:Toggle({
-    Title = "Show Window",
+MainTab:Toggle({
+    Title = "Anti-Knockback",
+    Desc = "Ignores knockback from hits. Always on while enabled here.",
+    Default = false,
+    Callback = function(val)
+        Cfg.AntiKB = val
+    end,
+})
+
+MainTab:Toggle({
+    Title = "Small Inventory",
     Desc = "Small floating inventory. Tap an item, then tap a slot to move it onto your real hotbar.",
     Default = false,
     Callback = function(val)
@@ -1419,6 +1508,15 @@ SettingsTab:Toggle({
 })
 
 CombatTab:Toggle({
+    Title = "Xbow Cart Button",
+    Desc = "Shows the floating XBOW CART button.",
+    Default = false,
+    Callback = function(val)
+        if xbowGui then xbowGui.Enabled = val end
+    end,
+})
+
+CombatTab:Toggle({
     Title = "Auto Totem",
     Desc = "Keeps a totem of undying in your offhand and refills it after one pops.",
     Default = false,
@@ -1427,16 +1525,25 @@ CombatTab:Toggle({
     end,
 })
 
-CombatTab:Toggle({
-    Title = "Auto Cobweb",
-    Desc = "Places a cobweb on the floor under the nearest enemy within 4 blocks. Needs cobwebs in the hotbar.",
+MainTab:Toggle({
+    Title = "Auto Cobweb Button",
+    Desc = "Shows a floating WEB button. One tap places one cobweb under the nearest enemy within 4 blocks. Needs cobwebs in the hotbar.",
     Default = false,
     Callback = function(val)
-        Cfg.AutoCobweb = val
+        if K.webGui then K.webGui.Enabled = val end
     end,
 })
 
-CombatTab:Toggle({
+MainTab:Toggle({
+    Title = "Lock Cobweb Button",
+    Desc = "Pins the WEB button so taps never drag it.",
+    Default = false,
+    Callback = function(val)
+        K.cobwebLocked = val
+    end,
+})
+
+MainTab:Toggle({
     Title = "Smart Gapple",
     Desc = "Eats a golden apple when health is low and an enemy is near. Uses the enchanted one when you are very low.",
     Default = false,
@@ -1445,12 +1552,21 @@ CombatTab:Toggle({
     end,
 })
 
-CombatTab:Toggle({
+MainTab:Toggle({
     Title = "Auto Pearl Escape",
     Desc = "At low health with an enemy close, throws an ender pearl away from them toward open space.",
     Default = false,
     Callback = function(val)
         Cfg.AutoPearl = val
+    end,
+})
+
+MainTab:Toggle({
+    Title = "Pearl Catching Button",
+    Desc = "Shows a floating CATCH button. One tap: silent aim straight up, throw an ender pearl, then a wind charge. Needs both in the hotbar.",
+    Default = false,
+    Callback = function(val)
+        if K.catchGui then K.catchGui.Enabled = val end
     end,
 })
 
@@ -2212,6 +2328,7 @@ ConfigTab:Button({
             keybinds   = kbCopy,
             autoMace   = Cfg.AutoMace,
             lungeSpeed = K.lunge_speed,
+            lungeEquip = K.windcharge_id,
             potions    = {
                 swiftness       = potionEnabled.swiftness == true,
                 strength        = potionEnabled.strength == true,
@@ -2245,6 +2362,8 @@ for i = 1, K.MAX_CONFIGS do
             Cfg.AutoMace = cfg.autoMace or false
             pcall(function() autoMaceToggle:Set(Cfg.AutoMace) end)
             K.lunge_speed = cfg.lungeSpeed or 0.1
+            K.windcharge_id = K.normalizeItemId(cfg.lungeEquip or "wind_charge")
+            pcall(function() lungeEquipInput:Set(K.windcharge_id) end)
             if cfg.potions and potionEnabled then
                 for potionType in pairs(potionEnabled) do
                     potionEnabled[potionType] = cfg.potions[potionType] == true
@@ -2646,7 +2765,7 @@ PotionTab:Button({
 })
 
 K.XBOW_REACH = 4.5
-K.XBOW_STEP_TICKS = 3
+K.XBOW_STEP_TICKS = 1
 local xbowJob = nil
 
 local function hotbarKindSlot(kind)
@@ -2750,7 +2869,14 @@ local function onXbowTick(state)
             filter = {"Solid"}
             base = job.fireFloor
         end
-        local aim = xbowAimPoint(base, eye, filter)
+        local isShot = step and step.kind == "use" and not step.rail and not step.cart and not step.fire
+        local aim
+        if isShot then
+            -- the shot goes at the TNT cart itself, half a block above the rail, with no block snapping
+            aim = base + Vector3.new(0, 0.5, 0)
+        else
+            aim = xbowAimPoint(base, eye, filter)
+        end
         local delta = aim - eye
         if delta.Magnitude > 1e-4 then
             local unit = delta.Unit
@@ -2810,6 +2936,42 @@ local function onXbowTick(state)
 end
 
 table.insert(Controller.beforeTick, 4, onXbowTick)
+
+-- Anti-Knockback | on while Cfg.AntiKB is set, or only for the length of an xbow cart job when Cfg.XbowAntiKB is set
+function K.akActive()
+    return Cfg.AntiKB or (Cfg.XbowAntiKB and xbowJob ~= nil)
+end
+
+-- hits reach the client as the net events "kb" and "kbSet", which the controller queues and applies to your own state.
+-- Net.emit is looked up on the module table for every event, so wrapping it drops those two before they are queued.
+-- "push" (wind charges, explosions) is left alone so your own boosts keep working.
+do
+    local originalEmit = Net.emit
+    if type(originalEmit) == "function" then
+        Net.emit = function(name, data)
+            if (name == "kb" or name == "kbSet") and K.akActive() then return end
+            return originalEmit(name, data)
+        end
+        K.akRestore = function() Net.emit = originalEmit end
+    else
+        warn("[maneclient] anti-knockback: Net.emit not found, feature disabled")
+    end
+end
+
+-- Cobweb button: one tap queues one cobweb under the nearest enemy, AUTO.web resolves it within about half a second
+K.webGui, K.webBtn = makeFloatBtn("WEB", function()
+    K.webOnce = true
+    K.webOnceUntil = nil
+end, -590, function() return K.cobwebLocked end)
+K.webGui.Enabled = false
+K.webBtn.TextSize = 12
+
+-- Pearl Catching button: one tap runs the sequence once
+K.catchGui, K.catchBtn = makeFloatBtn("CATCH", function()
+    K.catchStart()
+end, -670)
+K.catchGui.Enabled = false
+K.catchBtn.TextSize = 12
 
 local function startXbowCart()
     if xbowJob or not isAlive() then return end
@@ -2933,10 +3095,8 @@ local AUTO = {
     gappleHp = 10,
     pearlHp = 6,
     webRange = 4.3,
-    webLock = 100,
     ga = {phase = 0, prev = nil, start = 0, last = -1000},
     pearlLast = -1000,
-    webLast = {},
 }
 
 function AUTO.busy()
@@ -3031,8 +3191,9 @@ function AUTO.gapple(state)
     ga.start = tick
 end
 
-function AUTO.web(state)
-    if not Cfg.AutoCobweb or not state or not isAlive() or not u116_queue or AUTO.busy() then return end
+-- one placement attempt, returns true when a cobweb use was queued
+function AUTO.webTry(state)
+    if not state or not isAlive() or not u116_queue or AUTO.busy() then return end
     local eye = Controller.eye()
     if not eye then return end
     local slot = AUTO.slotById("cobweb")
@@ -3041,7 +3202,7 @@ function AUTO.web(state)
     local best, bestD = nil, AUTO.webRange
     for _, t in ipairs(World.targets()) do
         local d = (t.feet - state.pos).Magnitude
-        if d <= bestD and (AUTO.webLast[t.id] or 0) <= tick then best, bestD = t, d end
+        if d <= bestD then best, bestD = t, d end
     end
     if not best then return end
     local delta = Vector3.new(best.feet.X, best.feet.Y - 0.05, best.feet.Z) - eye
@@ -3058,12 +3219,75 @@ function AUTO.web(state)
     local look = (hit.pos - eye).Unit
     silentLook(math.atan2(-look.X, -look.Z), math.asin(math.clamp(look.Y, -0.999, 0.999)))
     u116_queue.uses = u116_queue.uses + 1
-    AUTO.webLast[best.id] = tick + AUTO.webLock
+    return true
+end
+
+-- Cfg.AutoCobweb keeps the old always-on behaviour, K.webOnce is the WEB button: one tap, one cobweb at the nearest enemy
+function AUTO.web(state)
+    local once = K.webOnce
+    if not (Cfg.AutoCobweb or once) then return end
+    if once and not K.webOnceUntil then K.webOnceUntil = Controller.tickCount + 10 end
+    local placed = AUTO.webTry(state)
+    if once then
+        if placed then
+            K.webOnce, K.webOnceUntil = nil, nil
+        elseif Controller.tickCount >= K.webOnceUntil then
+            K.webOnce, K.webOnceUntil = nil, nil
+            if K.notifyFn then K.notifyFn("Cobweb", "No enemy within range, or no cobweb in the hotbar") end
+        end
+    end
+end
+
+-- Pearl Catching | silent aim straight up, throw an ender pearl, then a wind charge about 0.1s later
+K.CATCH_GAP = 0.1
+K.catchJob = nil
+
+function K.catchStart()
+    if K.catchJob then return end
+    K.catchJob = {phase = 1, at = 0, started = os.clock(), prev = nil}
+end
+
+function AUTO.catch(state)
+    local job = K.catchJob
+    if not job then return end
+    if not state or not isAlive() or not u116_queue or os.clock() - job.started > 2 then
+        K.catchJob = nil
+        return
+    end
+    if os.clock() < job.at or AUTO.busy() then return end
+    local id = job.phase == 1 and "ender_pearl" or "wind_charge"
+    local slot = AUTO.slotById(id)
+    if not slot then
+        K.catchJob = nil
+        if K.notifyFn then K.notifyFn("Pearl Catching", "Hotbar needs ender_pearl and wind_charge") end
+        return
+    end
+    if (Hands.cooldownFraction(id) or 0) > 0 then
+        K.catchJob = nil
+        if K.notifyFn then K.notifyFn("Pearl Catching", id .. " is on cooldown") end
+        return
+    end
+    local prev = Hands.inv.selected
+    if job.phase == 1 then job.prev = prev end
+    if prev ~= slot then u116_queue.select = slot end
+    silentLook(Controller.yaw, math.rad(89))
+    u116_queue.uses = u116_queue.uses + 1
+    if job.phase == 1 then
+        job.phase = 2
+        job.at = os.clock() + K.CATCH_GAP
+    else
+        if job.prev and job.prev ~= slot then
+            pendingRestoreSlot = job.prev
+            pendingRestoreTick = Controller.tickCount + 1
+        end
+        K.catchJob = nil
+    end
 end
 
 table.insert(Controller.beforeTick, 6, AUTO.pearl)
 table.insert(Controller.beforeTick, 7, AUTO.gapple)
 table.insert(Controller.beforeTick, 8, AUTO.web)
+table.insert(Controller.beforeTick, AUTO.catch)
 
 local AURA = {}
 
@@ -3084,29 +3308,12 @@ function AURA.pick(eye)
     return best
 end
 
-AURA.HURT_WINDOW = 1.5
-AURA.lastHurt = -100
-AURA.lastHp = nil
-
--- [Health attribute on the local character | read from script usage, drop = incoming hit | not confirmed live]
-function AURA.watchHurt()
-    local char = LP.Character
-    local hp = char and char:GetAttribute("Health")
-    if type(hp) ~= "number" then
-        AURA.lastHp = nil
-        return
-    end
-    if AURA.lastHp and hp < AURA.lastHp - 1e-3 then AURA.lastHurt = os.clock() end
-    AURA.lastHp = hp
-end
-
-function AURA.underAttack()
-    if os.clock() - AURA.lastHurt > AURA.HURT_WINDOW then return false end
-    return getClosestTarget(Config.REACH + 3, 360) ~= nil
+-- enemy inside reach: the aura is about to hit, so a sword may be equipped
+function AURA.enemyClose()
+    return getClosestTarget(Config.REACH, 360) ~= nil
 end
 
 function AURA.tick(state)
-    AURA.watchHurt()
     if not Cfg.KillAura or not state or not isAlive() or not u116_queue then return end
     local tick = Controller.tickCount
     if lastMaceSmashTick == tick or AUTO.busy() then return end
@@ -3117,7 +3324,7 @@ function AURA.tick(state)
     local def = held and Items.def(held)
     local weapon = def and (def.kind == "sword" or def.kind == "axe" or def.kind == "spear" or def.kind == "mace" or def.kind == "trident")
     if not weapon then
-        if AURA.underAttack() then
+        if AURA.enemyClose() then
             local sw = getBestSwordSlot()
             if sw and Hands.inv.selected ~= sw then u116_queue.select = sw end
         end
@@ -3400,7 +3607,7 @@ unloadManeClient = function()
     connections = {}
     for _, list in ipairs({Controller.beforeTick, Controller.onTick}) do
         for i = #list, 1, -1 do
-            if list[i] == onPreTick or list[i] == onPostTick or list[i] == onShieldTick or list[i] == onElytraChainTick or list[i] == onXbowTick or list[i] == onTotemTick or list[i] == AUTO.pearl or list[i] == AUTO.gapple or list[i] == AUTO.web or list[i] == AURA.tick then table.remove(list, i) end
+            if list[i] == onPreTick or list[i] == onPostTick or list[i] == onShieldTick or list[i] == onElytraChainTick or list[i] == onXbowTick or list[i] == onTotemTick or list[i] == AUTO.pearl or list[i] == AUTO.gapple or list[i] == AUTO.web or list[i] == AUTO.catch or list[i] == AURA.tick then table.remove(list, i) end
         end
     end
     stopElytraChain()
@@ -3426,6 +3633,9 @@ unloadManeClient = function()
     if elyGui then elyGui:Destroy() end
     if xbowGui then xbowGui:Destroy() end
     if K.miniGui then K.miniGui:Destroy() end
+    if K.webGui then K.webGui:Destroy() end
+    if K.catchGui then K.catchGui:Destroy() end
+    if K.akRestore then pcall(K.akRestore) end
     pcall(function() Window:Destroy() end)
     env.ManeClientUnload = nil
 end
