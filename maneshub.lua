@@ -9,6 +9,9 @@ K.lunge_speed = 0.1
 K.lunge_locked = false
 K.lunge_debounce = false
 K.cobwebLocked = false
+K.catchLocked = false
+K.invLocked = false
+K.instaLocked = false
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -73,6 +76,8 @@ local Cfg = {
     ShieldBreaker       = false,
     AutoTotem           = false,
     AutoCobweb          = false,
+    AutoEscapeWeb       = false,
+    AuraWeapon          = "netherite_sword",
     AntiKB              = false,
     XbowAntiKB          = true,
     SmartGapple         = false,
@@ -341,6 +346,7 @@ local function queueMaceSmash(target)
         table.insert(u224_targets, {look = Controller.look(), target = target})
     end
     lastMaceSmashTick = Controller.tickCount
+    if K.playMaceSound then K.playMaceSound() end
     return true
 end
 
@@ -1165,6 +1171,46 @@ local Window = WindUI:CreateWindow({
     Size = UDim2.fromOffset(580, 460),
 })
 
+-- Autosave registry: tabs made from here on record every Toggle, Slider, Dropdown and Input under "tab/kind/title"
+-- (a repeated title gets #2, #3), so the settings can be saved and put back on the next launch
+K.ui = {}
+K.uiCount = {}
+K.floatReg = K.floatReg or {}
+K.autosaveDirty = false
+do
+    local originalTab = Window.Tab
+    Window.Tab = function(self, opts)
+        local tab = originalTab(self, opts)
+        local tabName = type(opts) == "table" and opts.Title or "Tab"
+        for _, method in ipairs({"Toggle", "Slider", "Dropdown", "Input"}) do
+            local originalElement = tab[method]
+            if type(originalElement) == "function" then
+                tab[method] = function(tabSelf, o)
+                    local entry = {kind = method}
+                    if type(o) == "table" and o.Title then
+                        local base = tabName .. "/" .. method .. "/" .. o.Title
+                        K.uiCount[base] = (K.uiCount[base] or 0) + 1
+                        K.ui[K.uiCount[base] > 1 and (base .. "#" .. K.uiCount[base]) or base] = entry
+                        entry.cb = o.Callback
+                        if method == "Slider" then entry.value = o.Value and o.Value.Default
+                        elseif method == "Toggle" then entry.value = o.Default
+                        else entry.value = o.Value end
+                        o.Callback = function(v)
+                            if type(v) ~= "table" then entry.value = v end
+                            K.autosaveDirty = true
+                            if entry.cb then return entry.cb(v) end
+                        end
+                    end
+                    local el = originalElement(tabSelf, o)
+                    entry.el = el
+                    return el
+                end
+            end
+        end
+        return tab
+    end
+end
+
 local function notify(title, content)
     pcall(function()
         WindUI:Notify({Title = title, Content = content, Duration = 3, Icon = "info"})
@@ -1310,9 +1356,12 @@ local function makeFloatBtn(text, callback, xOffset, lockFn)
     btn.InputEnded:Connect(function(i)
         if i.UserInputType == Enum.UserInputType.Touch or i.UserInputType == Enum.UserInputType.MouseButton1 then
             drag = false
+            if wasDragged then K.autosaveDirty = true end
             if not wasDragged then task.spawn(callback) end
         end
     end)
+    K.floatReg = K.floatReg or {}
+    K.floatReg[text] = {gui = gui, btn = btn}
     return gui, btn
 end
 
@@ -1329,7 +1378,7 @@ K.miniGui, K.miniBtn = makeFloatBtn("INV", function()
     if not MINI.gui then return end
     MINI.gui.Enabled = not MINI.gui.Enabled
     if MINI.gui.Enabled then MINI.refresh() end
-end, -430)
+end, -430, function() return K.invLocked end)
 K.miniGui.Enabled = false
 
 -- LUNGE SECTION
@@ -1425,6 +1474,140 @@ SettingsTab:Toggle({
     end,
 })
 
+SettingsTab:Dropdown({
+    Title = "Weapon",
+    Desc = "What Kill Aura equips when an enemy is close and you hold no weapon.",
+    Values = {"netherite_sword", "netherite_axe"},
+    Value = "netherite_sword",
+    Callback = function(val)
+        Cfg.AuraWeapon = val
+    end,
+})
+
+SettingsTab:Section({ Title = "Mace Sound" })
+
+-- Mace sound | one "huss" per mace hit while the toggle is on. The default sound is written into the executor workspace
+-- folder Maneclient_sounds on launch. The custom box can point to a Roblox sound id, a direct mp3/ogg link or a workspace file.
+K.SOUND_FOLDER = "Maneclient_sounds"
+K.SOUND_DEFAULT = "Maneclient_sounds/huss.mp3"
+K.maceSoundOn = false
+K.maceCustom = ""
+K.maceSound = nil
+K.HUSS_B64 = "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gYwwLQREIUNGZk4IZwCCyqacAjx8Z+GGBhRc5xwqOAgRJhU0sKNKASQTAw6AC8KDhgBghSWVGQIsmYKCO0Chcx1CM+awaOGRIYKPhplMZNRZNMABjHQcxUlFQNi6sAjBS0zXhYfM+bDRS0xcUMUFTHxoEpxgIqYaHGQiZggycAlmsABMGqqgQdMgExYEMIJTDhAzUiKEQsA5kzEZaXhgwZmMGMBgoLlgUMCCRQxERWY6ZFrFgDNCAwMnIVEwUICw2YcKGKB5dpCQYECuyGAJQ8GBkARNjUuAgM1JSMbJTQSRYxihMCRoxsIM3WTOjwyleEY8EGhkIGZkRGljgXBQMeL/++JkqQAP4YvOpnNgAAAADSDAAAAo8b7/Wc6AAAAANIMAAAD9YmIAJHgyEsMxOk9DEwB1DBBMIETIUMwMJFrg08iLamDl5liKZ3bGwDKPZIDm3ihjZYBk4VDTARAUITLygxsaMQMjIyASPgAkmYA4XRjCgcyEqNCQgSDCEBZS7VUQDJi5gZKMEw2YGGF3jH0Isqoss9p6eCUYGGbMCf///////////////gwZIgNTOz///////////////+kkzq/qrWxpbV6zfpLFukqV6gAAAECEAAAAAAAABw72ngCvlv/NGqgzGmNZf5gMnmVY9vX+ZgpUYmjvlv/NB8KNXZKNVST1rf/5kgEiERhMB5jacn////+ZnuYb6lkcMdib7XyZwMF//vX//+YaJqZLHaYZDsYSI6Y5GyPJBvet71///+GC0YICuZACmYgl4YhCaYnkAYzKn+//f/////5ggPJmYNZn2+hoazhjia5hu5hjyXhguLJiynH/+W9Zb1/////+ZDmkYTjCYkpcZAm0YwhiYMmMZDmQKkqYLpAYbjoLFNlvWW9Zb1////////5g8D5hIDZiiLBkQqpkMZ5gUPBiEnZh4QJisBxjiSRiqUxjmBZj0T5kIbZigKH///r///////////////8RlOYNCCGB4TAPAxbUwBCYEgAFAHMAw4MCQWIQHBIaGBYQFkyUGjAUGhoE2OVMQU1FMy4xMDBVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV"
+
+function K.b64decode(data)
+    local alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    local lookup = {}
+    for i = 1, #alphabet do lookup[alphabet:sub(i, i)] = i - 1 end
+    local out, buffer, bits = {}, 0, 0
+    for i = 1, #data do
+        local v = lookup[data:sub(i, i)]
+        if v then
+            buffer = buffer * 64 + v
+            bits = bits + 6
+            if bits >= 8 then
+                bits = bits - 8
+                out[#out + 1] = string.char(math.floor(buffer / 2 ^ bits) % 256)
+                buffer = buffer % 2 ^ bits
+            end
+        end
+    end
+    return table.concat(out)
+end
+
+-- creates Maneclient_sounds and the default sound inside it, returns the file path or nil when the executor cannot
+function K.ensureDefaultSound()
+    if not (makefolder and isfolder and isfile and writefile) then return nil end
+    pcall(function()
+        if not isfolder(K.SOUND_FOLDER) then makefolder(K.SOUND_FOLDER) end
+    end)
+    if not isfile(K.SOUND_DEFAULT) then
+        local ok = pcall(function() writefile(K.SOUND_DEFAULT, K.b64decode(K.HUSS_B64)) end)
+        if not ok then return nil end
+    end
+    return isfile(K.SOUND_DEFAULT) and K.SOUND_DEFAULT or nil
+end
+
+function K.resolveSoundId(source)
+    source = tostring(source or ""):gsub("^%s+", ""):gsub("%s+$", "")
+    if source == "" then
+        local path = K.ensureDefaultSound()
+        if path and getcustomasset then return getcustomasset(path) end
+        return nil
+    end
+    if source:match("^%d+$") then return "rbxassetid://" .. source end
+    if source:find("^rbxassetid://") or source:find("^rbxasset://") then return source end
+    if not (getcustomasset and isfile and writefile) then return nil end
+    if source:find("^https?://") then
+        local ext = source:lower():match("%.(mp3)") or source:lower():match("%.(ogg)") or "mp3"
+        K.ensureDefaultSound()
+        local path = K.SOUND_FOLDER .. "/custom." .. ext
+        local ok = pcall(function() writefile(path, game:HttpGet(source)) end)
+        if ok and isfile(path) then return getcustomasset(path) end
+        return nil
+    end
+    if isfile(source) then return getcustomasset(source) end
+    return nil
+end
+
+function K.dropMaceSound()
+    if K.maceSound then
+        K.maceSound:Destroy()
+        K.maceSound = nil
+    end
+end
+
+function K.buildMaceSound()
+    K.dropMaceSound()
+    task.spawn(function()
+        local id = K.resolveSoundId(K.maceCustom)
+        if not id then
+            notify("Mace Sound", "Could not load the sound, this executor may not support custom files")
+            return
+        end
+        if not K.maceSoundOn then return end
+        local snd = Instance.new("Sound")
+        snd.Name = "ManeMaceSound"
+        snd.SoundId = id
+        snd.Volume = 1
+        snd.Parent = game:GetService("SoundService")
+        K.maceSound = snd
+    end)
+end
+
+function K.playMaceSound()
+    local snd = K.maceSound
+    if K.maceSoundOn and snd then
+        pcall(function()
+            snd.TimePosition = 0
+            snd:Play()
+        end)
+    end
+end
+
+task.spawn(K.ensureDefaultSound)
+
+SettingsTab:Toggle({
+    Title = "Mace Sound",
+    Desc = "Plays a huss on every mace hit. Uses the sound in the Maneclient_sounds folder unless a custom one is set below.",
+    Default = false,
+    Callback = function(val)
+        K.maceSoundOn = val
+        if val then K.buildMaceSound() else K.dropMaceSound() end
+    end,
+})
+
+SettingsTab:Input({
+    Title = "Custom Mace Sound",
+    Desc = "Optional. A Roblox sound id, a direct mp3 link, or a workspace file name. Empty keeps the default huss.",
+    Placeholder = "empty = default huss",
+    Value = "",
+    Callback = function(text)
+        K.maceCustom = tostring(text or "")
+        if K.maceSoundOn then K.buildMaceSound() end
+    end,
+})
+
 SettingsTab:Section({ Title = "Elytra Mace" })
 
 SettingsTab:Toggle({
@@ -1466,6 +1649,15 @@ SettingsTab:Toggle({
     end,
 })
 
+SettingsTab:Toggle({
+    Title = "Lock Insta Cart Button",
+    Desc = "Pins the INSTA CART button so taps never drag it.",
+    Default = false,
+    Callback = function(val)
+        K.instaLocked = val
+    end,
+})
+
 SettingsTab:Section({ Title = "Mini Inventory" })
 
 MainTab:Toggle({
@@ -1499,6 +1691,15 @@ SettingsTab:Toggle({
 })
 
 SettingsTab:Toggle({
+    Title = "Lock Inventory Button",
+    Desc = "Pins the INV button so taps never drag it.",
+    Default = false,
+    Callback = function(val)
+        K.invLocked = val
+    end,
+})
+
+SettingsTab:Toggle({
     Title = "Lock Window",
     Desc = "Pins the mini inventory so its title bar never drags it.",
     Default = false,
@@ -1513,6 +1714,15 @@ CombatTab:Toggle({
     Default = false,
     Callback = function(val)
         if xbowGui then xbowGui.Enabled = val end
+    end,
+})
+
+CombatTab:Toggle({
+    Title = "Insta Cart Button",
+    Desc = "Shows a floating INSTA CART button: rail, TNT cart, then a normal bow drawn for 0.2s and released at the cart. Needs rail, TNT minecart, bow and arrows in the hotbar.",
+    Default = false,
+    Callback = function(val)
+        if K.instaGui then K.instaGui.Enabled = val end
     end,
 })
 
@@ -1544,6 +1754,15 @@ MainTab:Toggle({
 })
 
 MainTab:Toggle({
+    Title = "Auto Escape Cobweb",
+    Desc = "Stuck in a cobweb: throws an ender pearl to a nearby spot with no cobweb. Takes a pearl from your inventory to the hotbar if needed.",
+    Default = false,
+    Callback = function(val)
+        Cfg.AutoEscapeWeb = val
+    end,
+})
+
+MainTab:Toggle({
     Title = "Smart Gapple",
     Desc = "Eats a golden apple when health is low and an enemy is near. Uses the enchanted one when you are very low.",
     Default = false,
@@ -1567,6 +1786,15 @@ MainTab:Toggle({
     Default = false,
     Callback = function(val)
         if K.catchGui then K.catchGui.Enabled = val end
+    end,
+})
+
+MainTab:Toggle({
+    Title = "Lock Pearl Catching Button",
+    Desc = "Pins the CATCH button so taps never drag it.",
+    Default = false,
+    Callback = function(val)
+        K.catchLocked = val
     end,
 })
 
@@ -2409,7 +2637,6 @@ local lastPotionThrow = {
     swiftness       = 0,
     fire_resistance = 0,
 }
-K.POTION_COOLDOWN = 30
 local potionBusy = false
 
 local function findPotionInHotbar(potionType)
@@ -2450,41 +2677,47 @@ K.POTION_ORDER = {"swiftness", "strength", "fire_resistance"}
 K.POTION_NAMES = {swiftness = "Speed", strength = "Strength", fire_resistance = "Fire Resistance"}
 K.potionWarn = {}
 
+-- the Effects attribute sits on the Player (not the character), the game's StatusEffects.decode turns it into
+-- {name = {ticks = ...}}, exactly what its own effect HUD reads
+K.POTION_EFFECT = {swiftness = {"speed", "swiftness"}, strength = {"strength"}, fire_resistance = {"fire_resistance"}}
+K.potionRetry = {}
+do
+    local ok, m = pcall(resolveModule, Shared, "Systems.StatusEffects")
+    if ok and type(m) == "table" and type(m.decode) == "function" then K.statusEffects = m end
+end
+
+local function potionEffectActive(potionType)
+    local raw = LP:GetAttribute("Effects")
+    if type(raw) ~= "string" or raw == "" then return false end
+    local names = K.POTION_EFFECT[potionType] or {potionType}
+    if K.statusEffects then
+        local ok, fx = pcall(K.statusEffects.decode, raw)
+        if ok and type(fx) == "table" then
+            for _, name in ipairs(names) do
+                local e = fx[name]
+                if e and (type(e) ~= "table" or (e.ticks or 1) > 0) then return true end
+            end
+            return false
+        end
+    end
+    for _, name in ipairs(names) do
+        if raw:find(name, 1, true) then return true end
+    end
+    return false
+end
+
 local function enabledPotionTypes(dueOnly)
     local list = {}
     for _, potionType in ipairs(K.POTION_ORDER) do
-        if potionEnabled[potionType] and (not dueOnly or tick() - lastPotionThrow[potionType] >= K.POTION_COOLDOWN) then
-            table.insert(list, potionType)
+        if potionEnabled[potionType] then
+            if not dueOnly or (not potionEffectActive(potionType)
+                and tick() - lastPotionThrow[potionType] >= 3
+                and tick() >= (K.potionRetry[potionType] or 0)) then
+                table.insert(list, potionType)
+            end
         end
     end
     return list
-end
-
--- aim up once, then select each slot and use it one tick apart
-local function lobPotions(list)
-    local origPitch = Controller.pitch
-    Controller.pitch = math.rad(-80)
-    for _, entry in ipairs(list) do
-        local startStack = Hands.inv.hotbar[entry.slot]
-        local startCount = startStack and (startStack.count or 1) or 1
-        local function consumed()
-            local it = Hands.inv.hotbar[entry.slot]
-            return it == nil or it.id ~= "splash_potion" or it.potion ~= entry.type or (it.count or 1) < startCount
-        end
-        for attempt = 1, 2 do
-            Hands.select(entry.slot)
-            task.wait(0.05)
-            Input.setVirtual("use", true)
-            if u116_queue then
-                waitFor(function() return u116_queue.uses == 0 end, 0.4)
-            end
-            task.wait(0.03)
-            Input.setVirtual("use", false)
-            if waitFor(consumed, 0.9) then break end
-        end
-        entry.done = consumed()
-    end
-    Controller.pitch = origPitch
 end
 
 -- inventory slots: hotbar 1-9, offhand 10, main inventory 11-37 (index + 10), armor 101-104
@@ -2512,22 +2745,18 @@ local function pickParkingSlots(count, reserved, prevSlot)
     return slots
 end
 
--- every due potion goes out first; the hotbar items the potions displaced only come back afterwards
+-- Potions | one tap: park every wanted potion on the hotbar with hotbar-number swaps (no cursor), splash them one per
+-- tick from K.potionTick, then swap everything back
 local function throwPotions(types)
     if potionBusy or not isAlive() then return end
     potionBusy = true
-
     local prevSlot = Hands.inv.selected
-    local list = {}
-    local pending = {}
-    local reserved = {}
-    local parked = {}
-    local missing = {}
     local order = {}
     for i, t in ipairs(K.POTION_ORDER) do order[t] = i end
+    local list, pending, reserved, missing, parked = {}, {}, {}, {}, {}
 
-    for _, potionType in ipairs(types) do
-        if tick() - lastPotionThrow[potionType] >= K.POTION_COOLDOWN then
+    local ok, err = pcall(function()
+        for _, potionType in ipairs(types) do
             local hb = findPotionInHotbar(potionType)
             if hb then
                 table.insert(list, {slot = hb, type = potionType})
@@ -2535,103 +2764,76 @@ local function throwPotions(types)
             else
                 local idx = findPotionInInventory(potionType)
                 if idx then
-                    table.insert(pending, {potionType = potionType, invSlot = idx + 10})
+                    table.insert(pending, {type = potionType, invSlot = idx + 10})
                 else
                     table.insert(missing, potionType)
                 end
             end
         end
-    end
 
-    local guard = 0
-    repeat
-        guard = guard + 1
         if #pending > 0 then
             local targets = pickParkingSlots(#pending, reserved, prevSlot)
-            if #targets > 0 then
-                Net.send({a = "inv", op = "open"})
-                task.wait(0.1)
-                local ti = 1
-                local remaining = {}
-                for _, mv in ipairs(pending) do
-                    local hbSlot = targets[ti]
-                    if not hbSlot then
-                        table.insert(remaining, mv)
-                    else
-                        local displaced = Hands.inv.hotbar[hbSlot]
-                        invClick(mv.invSlot)
-                        local placed = false
-                        if waitFor(function() return isPotion(Hands.inv.cursor, mv.potionType) end, 0.8) then
-                            invClick(hbSlot)
-                            placed = waitFor(function() return isPotion(Hands.inv.hotbar[hbSlot], mv.potionType) end, 0.8)
-                            if Hands.inv.cursor ~= nil then
-                                invClick(mv.invSlot)
-                                waitFor(function() return Hands.inv.cursor == nil end, 0.8)
-                            end
-                        end
-                        if placed then
-                            ti = ti + 1
-                            reserved[hbSlot] = true
-                            table.insert(parked, {slot = hbSlot, invSlot = mv.invSlot, displaced = displaced})
-                            table.insert(list, {slot = hbSlot, type = mv.potionType})
-                        else
-                            table.insert(missing, mv.potionType)
-                        end
-                    end
+            Net.send({a = "inv", op = "open"})
+            task.wait(0.08)
+            for i, mv in ipairs(pending) do
+                local hb = targets[i]
+                if hb then
+                    Net.send({a = "inv", op = "key", slot = mv.invSlot, target = hb})
+                    table.insert(parked, {slot = hb, invSlot = mv.invSlot, type = mv.type})
+                else
+                    table.insert(missing, mv.type)
                 end
-                Net.send({a = "inv", op = "close"})
-                task.wait(0.1)
-                pending = remaining
-            else
-                for _, mv in ipairs(pending) do table.insert(missing, mv.potionType) end
-                pending = {}
+            end
+            -- a swap is its own inverse, so a late one is waited for and never sent twice
+            waitFor(function()
+                for _, p in ipairs(parked) do
+                    if not isPotion(Hands.inv.hotbar[p.slot], p.type) then return false end
+                end
+                return true
+            end, 1.0)
+            Net.send({a = "inv", op = "close"})
+            for _, p in ipairs(parked) do
+                if isPotion(Hands.inv.hotbar[p.slot], p.type) then
+                    p.landed = true
+                    table.insert(list, {slot = p.slot, type = p.type})
+                else
+                    table.insert(missing, p.type)
+                end
             end
         end
+
         if #list > 0 then
             table.sort(list, function(a, b) return order[a.type] < order[b.type] end)
-            lobPotions(list)
+            K.potionJob = {items = list, idx = 1, tries = 0, started = os.clock(), prev = prevSlot}
+            waitFor(function() return K.potionJob == nil end, 5)
+            K.potionJob = nil
             for _, e in ipairs(list) do
                 if e.done then
                     lastPotionThrow[e.type] = tick()
                 else
                     table.insert(missing, e.type)
                 end
-                reserved[e.slot] = nil
             end
-            list = {}
+        end
+
+        local back = {}
+        for _, p in ipairs(parked) do
+            if p.landed then table.insert(back, p) end
+        end
+        if #back > 0 then
+            Net.send({a = "inv", op = "open"})
+            task.wait(0.08)
+            for _, p in ipairs(back) do
+                Net.send({a = "inv", op = "key", slot = p.invSlot, target = p.slot})
+            end
             task.wait(0.15)
+            Net.send({a = "inv", op = "close"})
         end
-    until #pending == 0 or guard >= 4
+    end)
+    if not ok then warn("[maneclient] potions: " .. tostring(err)) end
 
-    local restore = {}
-    for _, p in ipairs(parked) do
-        if p.displaced then table.insert(restore, p) end
-    end
-    if #restore > 0 then
-        waitFor(function()
-            for _, p in ipairs(restore) do
-                local now = Hands.inv.hotbar[p.slot]
-                if now ~= nil and now.id == "splash_potion" then return false end
-            end
-            return true
-        end, 0.6)
-        Net.send({a = "inv", op = "open"})
-        task.wait(0.1)
-        for _, p in ipairs(restore) do
-            invClick(p.invSlot)
-            if waitFor(function() return Hands.inv.cursor ~= nil end, 0.8) then
-                invClick(p.slot)
-                waitFor(function() return Hands.inv.hotbar[p.slot] ~= nil end, 0.8)
-                if Hands.inv.cursor ~= nil then invClick(p.invSlot) end
-            end
-        end
-        Net.send({a = "inv", op = "close"})
-        task.wait(0.1)
-    end
-
-    Hands.select(prevSlot)
     for _, potionType in ipairs(missing) do
-        lastPotionThrow[potionType] = tick() - K.POTION_COOLDOWN + 10
+        K.potionRetry[potionType] = tick() + 10
         if tick() - (K.potionWarn[potionType] or -100) > 30 then
             K.potionWarn[potionType] = tick()
             notify("Potions", (K.POTION_NAMES[potionType] or potionType) .. " was not thrown: not found or the move failed")
@@ -2694,7 +2896,10 @@ potionFloatBtn.InputEnded:Connect(function(i)
         if not pfWd then
             task.spawn(function()
                 local list = enabledPotionTypes(false)
-                for _, potionType in ipairs(list) do lastPotionThrow[potionType] = 0 end
+                if #list == 0 then
+                    notify("Potions", "Pick a potion in the Potion tab first")
+                    return
+                end
                 throwPotions(list)
             end)
         end
@@ -2739,7 +2944,7 @@ PotionTab:Section({ Title = "Auto Throw" })
 
 PotionTab:Toggle({
     Title = "Auto Throw",
-    Desc = "Automatically throws enabled potions every 30s.",
+    Desc = "Throws an enabled potion again the moment its effect runs out.",
     Default = false,
     Callback = function(val)
         -- reset timers so it throws immediately on enable
@@ -2842,9 +3047,94 @@ local function xbowAimPoint(base, eye, filter)
     return hit and hit.pos or base
 end
 
+-- the real TNT cart entity, found the way the game's own pickCart does: a Model with a CartId attribute under
+-- World.folder.Carts, its pivot in studs, divided by Config.BLOCK for block units. Returns the middle of the cart box.
+function K.findCart(near, maxDist)
+    local folder = World.folder
+    local carts = folder and folder:FindFirstChild("Carts")
+    if not carts then return nil end
+    local best, bestD = nil, maxDist
+    for _, m in ipairs(carts:GetChildren()) do
+        if m:IsA("Model") and m:GetAttribute("CartId") then
+            local pos = m:GetPivot().Position / Config.BLOCK
+            local d = (pos - near).Magnitude
+            if d <= bestD then best, bestD = pos + Vector3.new(0, 0.35, 0), d end
+        end
+    end
+    return best
+end
+
+-- is there fire in the block cell centred on cellCenter (block units)
+function K.fireAt(cellCenter)
+    local folder = World.folder
+    local fire = folder and folder:FindFirstChild("Fire")
+    if not fire then return false end
+    for _, part in ipairs(fire:GetChildren()) do
+        if part:IsA("BasePart") and (part.Position / Config.BLOCK - cellCenter).Magnitude < 0.3 then return true end
+    end
+    return false
+end
+
+function K.rayHitsBox(origin, dir, maxT, center, half)
+    local tmin, tmax = 0, maxT
+    for _, axis in ipairs({"X", "Y", "Z"}) do
+        local o, d = origin[axis], dir[axis]
+        local lo, hi = center[axis] - half, center[axis] + half
+        if math.abs(d) < 1e-9 then
+            if o < lo or o > hi then return false end
+        else
+            local t1, t2 = (lo - o) / d, (hi - o) / d
+            if t1 > t2 then t1, t2 = t2, t1 end
+            tmin = math.max(tmin, t1)
+            tmax = math.min(tmax, t2)
+            if tmin > tmax then return false end
+        end
+    end
+    return true
+end
+
+-- aim point on the cart whose line from the eye crosses no fire cell and no solid block, the arrow cannot clip the fire
+function K.cartAimPoint(eye, center)
+    local cells = {}
+    local fire = World.folder and World.folder:FindFirstChild("Fire")
+    if fire then
+        for _, part in ipairs(fire:GetChildren()) do
+            if part:IsA("BasePart") then table.insert(cells, part.Position / Config.BLOCK) end
+        end
+    end
+    -- the cart box is 0.98 wide and 0.7 tall; center is its middle, offsets are tried from the middle outwards
+    local candidates = {center}
+    for _, off in ipairs({
+        {0, 0.3, 0}, {0.3, 0, 0}, {-0.3, 0, 0}, {0, 0, 0.3}, {0, 0, -0.3},
+        {0.3, 0.3, 0}, {-0.3, 0.3, 0}, {0, 0.3, 0.3}, {0, 0.3, -0.3},
+        {0.4, 0.2, 0.4}, {-0.4, 0.2, 0.4}, {0.4, 0.2, -0.4}, {-0.4, 0.2, -0.4},
+        {0, -0.25, 0}, {0.4, 0, 0}, {-0.4, 0, 0}, {0, 0, 0.4}, {0, 0, -0.4},
+    }) do
+        table.insert(candidates, center + Vector3.new(off[1], off[2], off[3]))
+    end
+    for _, point in ipairs(candidates) do
+        local delta = point - eye
+        local dist = delta.Magnitude
+        if dist > 1e-4 then
+            local dir = delta.Unit
+            local clear = true
+            for _, cell in ipairs(cells) do
+                if K.rayHitsBox(eye, dir, dist, cell, 0.5) then clear = false break end
+            end
+            if clear then
+                local wall = World.blockRay(eye, dir, dist, {"Solid"})
+                if not wall or wall.dist >= dist - 0.05 then return point end
+            end
+        end
+    end
+    return center
+end
+
+K.INSTA_DRAW = 0.2 -- seconds the normal bow is drawn before the release
+
 local function finishXbow(job)
     Input.setVirtual("use", false)
-    if Hands.using and Hands.using.kind == "crossbow" then pcall(Hands.stopUsing, false) end
+    if Hands.using and (Hands.using.kind == "crossbow" or Hands.using.kind == "bow") then pcall(Hands.stopUsing, false) end
     if u116_queue and Hands.inv.selected ~= job.prevSlot then u116_queue.select = job.prevSlot end
     xbowJob = nil
     task.delay(0.5, ensureCartStock)
@@ -2860,27 +3150,29 @@ local function onXbowTick(state)
     local tick = Controller.tickCount
     local step = job.steps[job.idx]
     local eye = Controller.eye()
-    if eye then
-        local filter = {"Solid", "Rails"}
-        local base = job.floor
-        if step and step.kind == "use" and step.rail then
-            filter = {"Solid"}
-        elseif step and step.kind == "use" and step.fire then
-            filter = {"Solid"}
-            base = job.fireFloor
-        end
-        local isShot = step and step.kind == "use" and not step.rail and not step.cart and not step.fire
-        local aim
-        if isShot then
-            -- the shot goes at the TNT cart itself, half a block above the rail, with no block snapping
-            aim = base + Vector3.new(0, 0.5, 0)
-        else
-            aim = xbowAimPoint(base, eye, filter)
-        end
-        local delta = aim - eye
+    local function aimAt(point)
+        local delta = point - eye
         if delta.Magnitude > 1e-4 then
             local unit = delta.Unit
             silentLook(math.atan2(-unit.X, -unit.Z), math.asin(math.clamp(unit.Y, -0.999, 0.999)))
+        end
+    end
+    if eye then
+        if job.holdAim and tick <= job.holdAim.untilTick then
+            -- the bow release is processed after this hook, so the aim stays on for one more tick
+            aimAt(job.holdAim.point)
+        elseif step and step.kind == "use" then
+            if step.rail then
+                aimAt(xbowAimPoint(job.floor, eye, {"Solid"}))
+            elseif step.fire then
+                aimAt(xbowAimPoint(job.fireFloor, eye, {"Solid"}))
+            elseif step.cart then
+                aimAt(xbowAimPoint(job.floor, eye, {"Solid", "Rails"}))
+            else
+                -- the crossbow shot: straight at the real TNT cart
+                local cart = K.findCart(job.floor, 2.5)
+                aimAt(cart and K.cartAimPoint(eye, cart) or (job.floor + Vector3.new(0, 0.35, 0)))
+            end
         end
     end
     if tick < job.nextTick then return end
@@ -2911,7 +3203,32 @@ local function onXbowTick(state)
         if Hands.inv.selected ~= step.slot then u116_queue.select = step.slot end
         u116_queue.uses = (u116_queue.uses or 0) + 1
         job.idx = job.idx + 1
+        job.waited = 0
         job.nextTick = tick + K.XBOW_STEP_TICKS
+    elseif step.kind == "draw" then
+        -- insta cart: normal bow, hold use for K.INSTA_DRAW seconds, release aimed at the cart
+        if not job.drawStart then
+            if Hands.using then pcall(Hands.stopUsing, false) end
+            if Hands.inv.selected ~= step.slot then u116_queue.select = step.slot end
+            job.drawStart = os.clock()
+            job.nextTick = tick + 1
+            return
+        end
+        Input.setVirtual("use", true)
+        local cart = K.findCart(job.floor, 2.5)
+        local held = os.clock() - job.drawStart
+        -- bowPower rises with draw time (full power at 1s), so a far cart gets a longer draw: 0.2s up to 3 blocks, 1s from 10
+        local reach = eye and ((cart or (job.floor + Vector3.new(0, 0.35, 0))) - eye).Magnitude or 0
+        local needed = K.INSTA_DRAW + math.clamp((reach - 3) / 7, 0, 1) * 0.8
+        if held >= needed and (cart or held > 1.5) and eye then
+            local point = cart and K.cartAimPoint(eye, cart) or (job.floor + Vector3.new(0, 0.35, 0))
+            aimAt(point)
+            job.holdAim = {point = point, untilTick = tick + 1}
+            Input.setVirtual("use", false)
+            job.drawStart = nil
+            job.idx = job.idx + 1
+            job.nextTick = tick + 3
+        end
     else
         local held = Hands.inv.hotbar[step.slot]
         if held and held.loaded then
@@ -2969,7 +3286,7 @@ K.webBtn.TextSize = 12
 -- Pearl Catching button: one tap runs the sequence once
 K.catchGui, K.catchBtn = makeFloatBtn("CATCH", function()
     K.catchStart()
-end, -670)
+end, -670, function() return K.catchLocked end)
 K.catchGui.Enabled = false
 K.catchBtn.TextSize = 12
 
@@ -3026,11 +3343,58 @@ local function startXbowCart()
     }
 end
 
+-- insta cart: rail, cart, then a normal (flame) bow drawn for K.INSTA_DRAW seconds and released at the cart
+local function startInstaCart()
+    if xbowJob or not isAlive() then return end
+    local state = Controller.state
+    local eye = Controller.eye()
+    if not state or not eye then return end
+    local hit = World.blockRay(eye, Controller.look(), K.XBOW_REACH, {"Solid"})
+    if not hit or hit.normal.Y < 0.5 then
+        notify("Insta Cart", "Look at the floor within 4 blocks")
+        return
+    end
+    if not hotbarKindSlot("tntcart") then ensureCartStock(true) end
+    local railSlot = hotbarKindSlot("rail")
+    local cartSlot = hotbarKindSlot("tntcart")
+    local bowSlot = hotbarKindSlot("bow")
+    local missing = {}
+    if not railSlot then table.insert(missing, "rail") end
+    if not cartSlot then table.insert(missing, "TNT minecart") end
+    if not bowSlot then table.insert(missing, "bow") end
+    if #missing > 0 then
+        notify("Insta Cart", "Missing in hotbar: " .. table.concat(missing, ", "))
+        return
+    end
+    if Hands.hasItem and not Hands.hasItem("arrow") then
+        notify("Insta Cart", "No arrows for the bow")
+        return
+    end
+    lastCartSlot = cartSlot
+    xbowJob = {
+        steps = {
+            {kind = "use", slot = railSlot, rail = true},
+            {kind = "use", slot = cartSlot, cart = true},
+            {kind = "draw", slot = bowSlot},
+        },
+        idx = 1,
+        nextTick = Controller.tickCount,
+        prevSlot = Hands.inv.selected,
+        floor = hit.pos,
+        insta = true,
+    }
+end
+
 local xbowBtn
 xbowGui, xbowBtn = makeFloatBtn("XBOW CART", startXbowCart, -350, function() return xbowLocked end)
 xbowGui.Enabled = false
 xbowBtn.TextSize = 11
 xbowBtn.TextWrapped = true
+
+K.instaGui, K.instaBtn = makeFloatBtn("INSTA CART", startInstaCart, -750, function() return K.instaLocked end)
+K.instaGui.Enabled = false
+K.instaBtn.TextSize = 11
+K.instaBtn.TextWrapped = true
 
 local TT = {busy = false, last = -100}
 
@@ -3284,10 +3648,160 @@ function AUTO.catch(state)
     end
 end
 
+-- Potions, tick side: one potion per tick, select + silent aim at your own feet + use, then confirm the stack went down
+function K.potionTick(state)
+    local job = K.potionJob
+    if not job then return end
+    if not state or not isAlive() or not u116_queue or os.clock() - job.started > 5 then
+        K.potionJob = nil
+        return
+    end
+    local item = job.items[job.idx]
+    if not item then
+        if job.prev and Hands.inv.selected ~= job.prev then u116_queue.select = job.prev end
+        K.potionJob = nil
+        return
+    end
+    if AUTO.busy() then return end
+    if job.sentAt then
+        local stack = Hands.inv.hotbar[item.slot]
+        local gone = stack == nil or stack.id ~= "splash_potion" or stack.potion ~= item.type or (stack.count or 1) < item.startCount
+        if gone then
+            item.done = true
+            job.idx = job.idx + 1
+            job.sentAt = nil
+            job.tries = 0
+        elseif os.clock() - job.sentAt > 0.35 then
+            job.sentAt = nil
+            job.tries = job.tries + 1
+            if job.tries >= 3 then
+                job.idx = job.idx + 1
+                job.tries = 0
+            end
+        end
+        return
+    end
+    local stack = Hands.inv.hotbar[item.slot]
+    if not isPotion(stack, item.type) then
+        job.idx = job.idx + 1
+        return
+    end
+    item.startCount = stack.count or 1
+    if Hands.inv.selected ~= item.slot then u116_queue.select = item.slot end
+    silentLook(Controller.yaw, -math.rad(80))
+    u116_queue.uses = u116_queue.uses + 1
+    job.sentAt = os.clock()
+end
+
+-- Auto Escape Cobweb | stuck in a web: find a water bucket, park it on the hotbar if it is in the inventory, aim at your
+-- own feet and place the water in the cell with the web
+K.escapeLast = -100
+K.escapeBusy = false
+
+function K.findPhysics()
+    local function isPhysics(m)
+        return type(m) == "table" and type(rawget(m, "webAt")) == "function" and type(rawget(m, "knockbackVelocity")) == "function"
+    end
+    if getloadedmodules then
+        for _, inst in ipairs(getloadedmodules()) do
+            local ok, m = pcall(require, inst)
+            if ok and isPhysics(m) then return m end
+        end
+    end
+    for _, inst in ipairs(Shared:GetDescendants()) do
+        if inst:IsA("ModuleScript") then
+            local ok, m = pcall(require, inst)
+            if ok and isPhysics(m) then return m end
+        end
+    end
+    return nil
+end
+K.physics = K.findPhysics()
+if not K.physics then warn("[maneclient] auto escape cobweb: physics module not found, feature disabled") end
+
+function K.fetchItemToHotbar(itemId)
+    if K.escapeBusy then return end
+    K.escapeBusy = true
+    task.spawn(function()
+        pcall(function()
+            local invIndex = nil
+            for k, item in pairs(Hands.inv.inventory) do
+                if type(k) == "number" and item and item.id == itemId then invIndex = k break end
+            end
+            if not invIndex then
+                if K.notifyFn then K.notifyFn("Auto Escape Cobweb", "No " .. itemId .. " in the inventory") end
+                return
+            end
+            local targets = pickParkingSlots(1, {}, Hands.inv.selected)
+            local hb = targets[1]
+            if not hb then return end
+            Net.send({a = "inv", op = "open"})
+            task.wait(0.08)
+            Net.send({a = "inv", op = "key", slot = invIndex + 10, target = hb})
+            waitFor(function()
+                local st = Hands.inv.hotbar[hb]
+                return st ~= nil and st.id == itemId
+            end, 1.0)
+            Net.send({a = "inv", op = "close"})
+        end)
+        K.escapeBusy = false
+    end)
+end
+
+-- water does not break the cobweb, so the way out is a pearl to a nearby spot that has no web
+function AUTO.escape(state)
+    if not Cfg.AutoEscapeWeb or not K.physics or not state or not isAlive() or not u116_queue then return end
+    if K.escapeBusy or AUTO.busy() then return end
+    local tick = Controller.tickCount
+    if tick - K.escapeLast < 10 then return end
+    local inWeb = K.physics.webAt(state.pos) or K.physics.webAt(state.pos + Vector3.new(0, 0.9, 0))
+    if not inWeb then return end
+    local slot = AUTO.slotById("ender_pearl")
+    if not slot then
+        K.escapeLast = tick
+        K.fetchItemToHotbar("ender_pearl")
+        return
+    end
+    if (Hands.cooldownFraction("ender_pearl") or 0) > 0 then return end
+    local eye = Controller.eye()
+    if not eye then return end
+    -- eight directions: the spot 6 blocks out must not be a web, and the line to it must be open; the longest open line wins
+    local bestYaw, bestClear = nil, nil
+    for step = 0, 7 do
+        local a = math.rad(step * 45)
+        local d = Vector3.new(math.cos(a), 0, math.sin(a))
+        local spot = state.pos + d * 6
+        if not K.physics.webAt(spot) and not K.physics.webAt(spot + Vector3.new(0, 0.9, 0)) then
+            local hit = World.blockRay(eye, (d + Vector3.new(0, 0.3, 0)).Unit, 30, {"Solid"})
+            local clear = hit and hit.dist or 30
+            if clear >= 8 and (not bestClear or clear > bestClear) then
+                bestClear = clear
+                bestYaw = math.atan2(-d.X, -d.Z)
+            end
+        end
+    end
+    if not bestYaw then
+        K.escapeLast = tick
+        if K.notifyFn then K.notifyFn("Auto Escape Cobweb", "No open web-free spot to pearl to") end
+        return
+    end
+    local prev = Hands.inv.selected
+    if prev ~= slot then
+        u116_queue.select = slot
+        pendingRestoreSlot = prev
+        pendingRestoreTick = tick + 1
+    end
+    silentLook(bestYaw, math.rad(20))
+    u116_queue.uses = u116_queue.uses + 1
+    K.escapeLast = tick
+end
+
 table.insert(Controller.beforeTick, 6, AUTO.pearl)
 table.insert(Controller.beforeTick, 7, AUTO.gapple)
 table.insert(Controller.beforeTick, 8, AUTO.web)
-table.insert(Controller.beforeTick, AUTO.catch)
+table.insert(Controller.beforeTick, 9, AUTO.catch)
+table.insert(Controller.beforeTick, 9, K.potionTick)
+table.insert(Controller.beforeTick, 9, AUTO.escape)
 
 local AURA = {}
 
@@ -3309,6 +3823,14 @@ function AURA.pick(eye)
 end
 
 -- enemy inside reach: the aura is about to hit, so a sword may be equipped
+function K.slotForId(id)
+    for i = 1, 9 do
+        local st = Hands.inv.hotbar[i]
+        if st and st.id == id then return i end
+    end
+    return nil
+end
+
 function AURA.enemyClose()
     return getClosestTarget(Config.REACH, 360) ~= nil
 end
@@ -3325,7 +3847,7 @@ function AURA.tick(state)
     local weapon = def and (def.kind == "sword" or def.kind == "axe" or def.kind == "spear" or def.kind == "mace" or def.kind == "trident")
     if not weapon then
         if AURA.enemyClose() then
-            local sw = getBestSwordSlot()
+            local sw = K.slotForId(Cfg.AuraWeapon) or getBestSwordSlot()
             if sw and Hands.inv.selected ~= sw then u116_queue.select = sw end
         end
         return
@@ -3336,9 +3858,12 @@ function AURA.tick(state)
     local critReady = state.fallDistance > 0 and not state.onGround and not state.inWater and not state.sprinting
     if not critReady then
         if Cfg.AuraAutoCrit then
-            state.fallDistance = math.max(state.fallDistance, 0.2)
+            state.fallDistance = math.max(state.fallDistance, 0.3)
             state.onGround = false
             state.sprinting = false
+            -- the attack snapshot also sends vel, a hit from the ground has no downward speed
+            local v = state.vel
+            if v and v.Y > -0.1 then state.vel = Vector3.new(v.X, -0.1, v.Z) end
         elseif Cfg.AuraCritOnly then
             return
         end
@@ -3603,11 +4128,12 @@ track(RunService.RenderStepped:Connect(function()
 end))
 
 unloadManeClient = function()
+    if K.autosaveSave then pcall(K.autosaveSave) end
     for _, conn in ipairs(connections) do pcall(function() conn:Disconnect() end) end
     connections = {}
     for _, list in ipairs({Controller.beforeTick, Controller.onTick}) do
         for i = #list, 1, -1 do
-            if list[i] == onPreTick or list[i] == onPostTick or list[i] == onShieldTick or list[i] == onElytraChainTick or list[i] == onXbowTick or list[i] == onTotemTick or list[i] == AUTO.pearl or list[i] == AUTO.gapple or list[i] == AUTO.web or list[i] == AUTO.catch or list[i] == AURA.tick then table.remove(list, i) end
+            if list[i] == onPreTick or list[i] == onPostTick or list[i] == onShieldTick or list[i] == onElytraChainTick or list[i] == onXbowTick or list[i] == onTotemTick or list[i] == AUTO.pearl or list[i] == AUTO.gapple or list[i] == AUTO.web or list[i] == AUTO.catch or list[i] == K.potionTick or list[i] == AUTO.escape or list[i] == AURA.tick then table.remove(list, i) end
         end
     end
     stopElytraChain()
@@ -3635,8 +4161,90 @@ unloadManeClient = function()
     if K.miniGui then K.miniGui:Destroy() end
     if K.webGui then K.webGui:Destroy() end
     if K.catchGui then K.catchGui:Destroy() end
+    if K.maceSound then K.maceSound:Destroy() end
+    if K.instaGui then K.instaGui:Destroy() end
     if K.akRestore then pcall(K.akRestore) end
     pcall(function() Window:Destroy() end)
     env.ManeClientUnload = nil
 end
 env.ManeClientUnload = unloadManeClient
+
+-- Autosave | always on, no toggle: every switch, slider, dropdown and input by tab and title, the potion picks and
+-- the position of every floating button go to ManeClient/autosave.json and come back on the next launch
+function K.autosaveCollect()
+    local data = {ui = {}, pos = {}, potions = {}, lunge = K.lunge_speed}
+    for key, entry in pairs(K.ui) do
+        local v = entry.value
+        if v ~= nil and type(v) ~= "table" and type(v) ~= "function" then data.ui[key] = v end
+    end
+    for name, reg in pairs(K.floatReg) do
+        local pos = reg.btn.Position
+        data.pos[name] = {pos.X.Scale, pos.X.Offset, pos.Y.Scale, pos.Y.Offset}
+    end
+    if potionEnabled then
+        for potionType, on in pairs(potionEnabled) do data.potions[potionType] = on == true end
+    end
+    return data
+end
+
+function K.autosaveSignature(data)
+    local parts = {}
+    for key, v in pairs(data.ui) do table.insert(parts, key .. "=" .. tostring(v)) end
+    for name, p in pairs(data.pos) do table.insert(parts, name .. "@" .. table.concat(p, ",")) end
+    for name, on in pairs(data.potions) do table.insert(parts, name .. ":" .. tostring(on)) end
+    table.insert(parts, "lunge=" .. tostring(data.lunge))
+    table.sort(parts)
+    return table.concat(parts, "|")
+end
+
+function K.autosaveSave()
+    local data = K.autosaveCollect()
+    local sig = K.autosaveSignature(data)
+    if sig == K.autosaveLastSig then return end
+    saveToFile("autosave", data)
+    K.autosaveLastSig = sig
+    K.autosaveDirty = false
+end
+
+function K.autosaveLoad()
+    local data = loadFromFile("autosave")
+    if type(data) ~= "table" then return end
+    for key, value in pairs(data.ui or {}) do
+        local entry = K.ui[key]
+        if entry and entry.el then
+            entry.value = value
+            pcall(function()
+                if entry.kind == "Dropdown" then entry.el:Select(value) else entry.el:Set(value) end
+            end)
+            if entry.cb then pcall(entry.cb, value) end
+        end
+    end
+    for name, p in pairs(data.pos or {}) do
+        local reg = K.floatReg[name]
+        if reg and type(p) == "table" and #p == 4 then
+            reg.btn.Position = UDim2.new(p[1], p[2], p[3], p[4])
+        end
+    end
+    if potionEnabled and type(data.potions) == "table" then
+        for potionType in pairs(potionEnabled) do potionEnabled[potionType] = data.potions[potionType] == true end
+        if potionHost then
+            for _, tr in ipairs(potionHost.triggers) do pcall(tr.refresh) end
+        end
+    end
+    if type(data.lunge) == "number" then K.lunge_speed = data.lunge end
+    K.autosaveLastSig = K.autosaveSignature(K.autosaveCollect())
+    K.autosaveDirty = false
+end
+
+pcall(K.autosaveLoad)
+
+do
+    local acc = 0
+    track(RunService.Heartbeat:Connect(function(dt)
+        acc = acc + dt
+        if acc >= 3 then
+            acc = 0
+            pcall(K.autosaveSave)
+        end
+    end))
+end
