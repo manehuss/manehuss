@@ -77,6 +77,7 @@ local Cfg = {
     AutoTotem           = false,
     AutoCobweb          = false,
     AutoEscapeWeb       = false,
+    BreachSwap          = false,
     AuraWeapon          = "netherite_sword",
     AntiKB              = false,
     XbowAntiKB          = true,
@@ -347,6 +348,7 @@ local function queueMaceSmash(target)
     end
     lastMaceSmashTick = Controller.tickCount
     if K.playMaceSound then K.playMaceSound() end
+    if K.noteMaceHit then K.noteMaceHit(target) end
     return true
 end
 
@@ -1308,6 +1310,11 @@ local ConfigTab = Window:Tab({
     Title = "Config",
     Icon = "save",
 })
+local MusicTab = Window:Tab({
+    Title = "Music",
+    Icon = "music",
+})
+
 local MiscTab = Window:Tab({
     Title = "Misc",
     Icon = "info",
@@ -1474,6 +1481,16 @@ SettingsTab:Toggle({
     end,
 })
 
+SettingsTab:Slider({
+    Title = "Extra Reach",
+    Desc = "Extra reach for your own taps, used by the Hitbox Expander only. Kill Aura, Auto Mace and Elytra Mace always use the normal reach.",
+    Step = 0.25,
+    Value = {Min = 0, Max = 10, Default = 0},
+    Callback = function(val)
+        K.extraReach = math.min(val, K.REACH_CAP - Config.REACH)
+    end,
+})
+
 SettingsTab:Dropdown({
     Title = "Weapon",
     Desc = "What Kill Aura equips when an enemy is close and you hold no weapon.",
@@ -1484,7 +1501,7 @@ SettingsTab:Dropdown({
     end,
 })
 
-SettingsTab:Section({ Title = "Mace Sound" })
+MiscTab:Section({ Title = "Mace Sound" })
 
 -- Mace sound | one "huss" per mace hit while the toggle is on. The default sound is written into the executor workspace
 -- folder Maneclient_sounds on launch. The custom box can point to a Roblox sound id, a direct mp3/ogg link or a workspace file.
@@ -1587,7 +1604,7 @@ end
 
 task.spawn(K.ensureDefaultSound)
 
-SettingsTab:Toggle({
+MiscTab:Toggle({
     Title = "Mace Sound",
     Desc = "Plays a huss on every mace hit. Uses the sound in the Maneclient_sounds folder unless a custom one is set below.",
     Default = false,
@@ -1597,14 +1614,93 @@ SettingsTab:Toggle({
     end,
 })
 
-SettingsTab:Input({
+-- every mp3/ogg inside Maneclient_sounds, so a file is picked from a list instead of typed
+function K.soundFiles()
+    local names = {}
+    if listfiles and isfolder and isfolder(K.SOUND_FOLDER) then
+        local ok, paths = pcall(listfiles, K.SOUND_FOLDER)
+        if ok then
+            for _, path in ipairs(paths) do
+                local name = tostring(path):match("([^/\\]+)$")
+                local lower = name and name:lower()
+                if lower and (lower:match("%.mp3$") or lower:match("%.ogg$")) then table.insert(names, name) end
+            end
+        end
+    end
+    table.sort(names)
+    if #names == 0 then names = {"huss.mp3"} end
+    return names
+end
+
+K.soundDropdown = MiscTab:Dropdown({
+    Title = "Sound File",
+    Desc = "Files in the Maneclient_sounds folder of your executor workspace. Drop your own mp3 or ogg there, then press Refresh.",
+    Values = K.soundFiles(),
+    Value = "huss.mp3",
+    Callback = function(name)
+        if type(name) ~= "string" then return end
+        K.maceCustom = (name == "huss.mp3") and "" or (K.SOUND_FOLDER .. "/" .. name)
+        if K.maceSoundOn then K.buildMaceSound() end
+    end,
+})
+
+MiscTab:Button({
+    Title = "Refresh Sound List",
+    Callback = function()
+        pcall(function() K.soundDropdown:Refresh(K.soundFiles()) end)
+    end,
+})
+
+MiscTab:Input({
     Title = "Custom Mace Sound",
-    Desc = "Optional. A Roblox sound id, a direct mp3 link, or a workspace file name. Empty keeps the default huss.",
+    Desc = "Optional. A Roblox sound id or a direct mp3 link. Empty keeps the file chosen above.",
     Placeholder = "empty = default huss",
     Value = "",
     Callback = function(text)
         K.maceCustom = tostring(text or "")
         if K.maceSoundOn then K.buildMaceSound() end
+    end,
+})
+
+SettingsTab:Section({ Title = "Breach Swap" })
+
+SettingsTab:Toggle({
+    Title = "Breach Swap",
+    Desc = "Tap attack while jumping: after the delay below it hits with the Breach mace, then swaps to your sword for a crit. No fall height needed. Needs a Breach mace and a sword in the hotbar.",
+    Default = false,
+    Callback = function(val)
+        Cfg.BreachSwap = val
+    end,
+})
+
+SettingsTab:Slider({
+    Title = "Breach Swap Delay",
+    Desc = "How long after your tap the swap begins. 5 is about 0.5 seconds, 10 is about 4 seconds, the lowest settings still wait 0.2s.",
+    Step = 1,
+    Value = {Min = 1, Max = 10, Default = 5},
+    Callback = function(val)
+        K.breachScale = val
+    end,
+})
+
+SettingsTab:Section({ Title = "Hitbox Expander" })
+
+SettingsTab:Toggle({
+    Title = "Hitbox Expander",
+    Desc = "Enlarges enemy hitboxes for your own taps. A swing that just misses is silent-aimed onto the player so it still hits. Separate from Kill Aura.",
+    Default = false,
+    Callback = function(val)
+        K.hitboxOn = val
+    end,
+})
+
+SettingsTab:Slider({
+    Title = "Hitbox Size",
+    Desc = "How many blocks bigger the hitbox is on every side.",
+    Step = 0.25,
+    Value = {Min = 0.25, Max = 1.25, Default = 0.5},
+    Callback = function(val)
+        K.hitboxSize = math.min(val, 1.25)
     end,
 })
 
@@ -2745,17 +2841,117 @@ local function pickParkingSlots(count, reserved, prevSlot)
     return slots
 end
 
--- Potions | one tap: park every wanted potion on the hotbar with hotbar-number swaps (no cursor), splash them one per
--- tick from K.potionTick, then swap everything back
+-- aim down once, then per potion: select it, hold use until the game has taken the use, release, and confirm the stack
+-- went down. A failed one is retried once. About 0.1s per potion.
+-- silent aim straight down for the whole run: this tick hook sets it before the game reads your look on every tick, and the
+-- normal post-tick restore gives your real look back afterwards
+K.potionAimUntil = 0
+
+function K.potionAimTick(state)
+    if os.clock() < K.potionAimUntil and isAlive() then
+        silentLook(Controller.yaw, -math.rad(85))
+    end
+end
+
+-- per potion: select it, hold use until the game has taken the use, release, confirm the stack went down, up to 3 tries
+function K.lobPotions(list)
+    for _, entry in ipairs(list) do
+        K.potionAimUntil = os.clock() + 1.5
+        local startStack = Hands.inv.hotbar[entry.slot]
+        local startCount = startStack and (startStack.count or 1) or 1
+        local function consumed()
+            local it = Hands.inv.hotbar[entry.slot]
+            return it == nil or it.id ~= "splash_potion" or it.potion ~= entry.type or (it.count or 1) < startCount
+        end
+        for attempt = 1, 3 do
+            Hands.select(entry.slot)
+            task.wait(0.05)
+            Input.setVirtual("use", true)
+            if u116_queue then
+                waitFor(function() return u116_queue.uses == 0 end, 0.4)
+            end
+            task.wait(0.03)
+            Input.setVirtual("use", false)
+            if waitFor(consumed, 0.5) then break end
+            K.potionAimUntil = os.clock() + 1.5
+        end
+        entry.done = consumed()
+    end
+    K.potionAimUntil = 0
+end
+
+-- one potion from the inventory onto a hotbar slot: the hotbar-number swap first, then the cursor clicks the game's own
+-- inventory screen uses if the swap did not land. Never leaves an item on the cursor.
+-- what potion-like stacks the hub can see, so a "not found" is never a mystery
+function K.potionSummary()
+    local seen = {}
+    local function add(st, where)
+        if st and tostring(st.id):find("potion") then
+            table.insert(seen, where .. " " .. tostring(st.id) .. ":" .. tostring(st.potion) .. " x" .. tostring(st.count or 1))
+        end
+    end
+    for i = 1, 9 do add(Hands.inv.hotbar[i], "hotbar") end
+    for k, st in pairs(Hands.inv.inventory) do
+        if type(k) == "number" then add(st, "inv") end
+    end
+    if #seen == 0 then return "no potion items at all" end
+    return table.concat(seen, ", ", 1, math.min(#seen, 6))
+end
+
+function K.parkPotion(mv, hbSlot)
+    local function landed() return isPotion(Hands.inv.hotbar[hbSlot], mv.type) end
+    local function dropCursor()
+        if Hands.inv.cursor ~= nil then
+            invClick(mv.invSlot)
+            waitFor(function() return Hands.inv.cursor == nil end, 0.6)
+        end
+    end
+    Net.send({a = "inv", op = "key", slot = mv.invSlot, target = hbSlot})
+    if waitFor(landed, 0.35) then return true end
+    invClick(mv.invSlot)
+    if waitFor(function() return isPotion(Hands.inv.cursor, mv.type) end, 0.6) then
+        invClick(hbSlot)
+        waitFor(landed, 0.6)
+    end
+    dropCursor()
+    return landed()
+end
+
+-- the reverse: what the potion displaced goes back to its hotbar slot, and leftover potions go back to the inventory
+function K.unparkPotion(p)
+    local function restored()
+        local now = Hands.inv.hotbar[p.slot]
+        if p.displaced then return now ~= nil and now.id == p.displaced.id end
+        return not (now ~= nil and now.id == "splash_potion")
+    end
+    if restored() then return true end
+    Net.send({a = "inv", op = "key", slot = p.invSlot, target = p.slot})
+    if waitFor(restored, 0.35) then return true end
+    invClick(p.invSlot)
+    if waitFor(function() return Hands.inv.cursor ~= nil end, 0.6) then
+        invClick(p.slot)
+        waitFor(restored, 0.6)
+    end
+    if Hands.inv.cursor ~= nil then
+        invClick(p.invSlot)
+        waitFor(function() return Hands.inv.cursor == nil end, 0.6)
+    end
+    return restored()
+end
+
+-- Potions | one tap: park every wanted potion on the hotbar with hotbar-number swaps (no cursor), splash them all,
+-- then swap everything back
 local function throwPotions(types)
     if potionBusy or not isAlive() then return end
     potionBusy = true
     local prevSlot = Hands.inv.selected
     local order = {}
     for i, t in ipairs(K.POTION_ORDER) do order[t] = i end
-    local list, pending, reserved, missing, parked = {}, {}, {}, {}, {}
+    local list, pending, reserved, missing, parked, stuck = {}, {}, {}, {}, {}, {}
+    local why = {}
 
     local ok, err = pcall(function()
+        -- 1. what is on the hotbar already, and what has to come out of the inventory
         for _, potionType in ipairs(types) do
             local hb = findPotionInHotbar(potionType)
             if hb then
@@ -2767,10 +2963,12 @@ local function throwPotions(types)
                     table.insert(pending, {type = potionType, invSlot = idx + 10})
                 else
                     table.insert(missing, potionType)
+                    why[potionType] = "no splash_potion:" .. potionType .. " in the hotbar or inventory. I can see: " .. K.potionSummary()
                 end
             end
         end
 
+        -- 2. every missing potion goes onto the hotbar in one inventory session
         if #pending > 0 then
             local targets = pickParkingSlots(#pending, reserved, prevSlot)
             Net.send({a = "inv", op = "open"})
@@ -2778,67 +2976,60 @@ local function throwPotions(types)
             for i, mv in ipairs(pending) do
                 local hb = targets[i]
                 if hb then
-                    Net.send({a = "inv", op = "key", slot = mv.invSlot, target = hb})
-                    table.insert(parked, {slot = hb, invSlot = mv.invSlot, type = mv.type})
+                    local displaced = Hands.inv.hotbar[hb]
+                    if K.parkPotion(mv, hb) then
+                        table.insert(parked, {slot = hb, invSlot = mv.invSlot, displaced = displaced})
+                        table.insert(list, {slot = hb, type = mv.type})
+                    else
+                        table.insert(missing, mv.type)
+                        why[mv.type] = "found in the inventory but moving it to the hotbar failed (swap and clicks)"
+                    end
                 else
                     table.insert(missing, mv.type)
+                    why[mv.type] = "no hotbar slot was free to put it in"
                 end
             end
-            -- a swap is its own inverse, so a late one is waited for and never sent twice
-            waitFor(function()
-                for _, p in ipairs(parked) do
-                    if not isPotion(Hands.inv.hotbar[p.slot], p.type) then return false end
-                end
-                return true
-            end, 1.0)
             Net.send({a = "inv", op = "close"})
-            for _, p in ipairs(parked) do
-                if isPotion(Hands.inv.hotbar[p.slot], p.type) then
-                    p.landed = true
-                    table.insert(list, {slot = p.slot, type = p.type})
-                else
-                    table.insert(missing, p.type)
-                end
-            end
+            task.wait(0.12) -- a throw is ignored while the server still has the inventory open
         end
 
+        -- 3. splash them all, aimed straight down
         if #list > 0 then
             table.sort(list, function(a, b) return order[a.type] < order[b.type] end)
-            K.potionJob = {items = list, idx = 1, tries = 0, started = os.clock(), prev = prevSlot}
-            waitFor(function() return K.potionJob == nil end, 5)
-            K.potionJob = nil
+            K.lobPotions(list)
             for _, e in ipairs(list) do
                 if e.done then
                     lastPotionThrow[e.type] = tick()
                 else
                     table.insert(missing, e.type)
+                    why[e.type] = "it was on the hotbar but the game did not take the throw"
                 end
             end
         end
 
-        local back = {}
-        for _, p in ipairs(parked) do
-            if p.landed then table.insert(back, p) end
-        end
-        if #back > 0 then
+        -- 4. put back what the potions displaced
+        if #parked > 0 then
             Net.send({a = "inv", op = "open"})
             task.wait(0.08)
-            for _, p in ipairs(back) do
-                Net.send({a = "inv", op = "key", slot = p.invSlot, target = p.slot})
+            for _, p in ipairs(parked) do
+                if not K.unparkPotion(p) then table.insert(stuck, p) end
             end
-            task.wait(0.15)
             Net.send({a = "inv", op = "close"})
+            task.wait(0.1)
         end
+        pcall(Hands.select, prevSlot)
     end)
+    K.potionAimUntil = 0
     if not ok then warn("[maneclient] potions: " .. tostring(err)) end
 
     for _, potionType in ipairs(missing) do
         K.potionRetry[potionType] = tick() + 10
         if tick() - (K.potionWarn[potionType] or -100) > 30 then
             K.potionWarn[potionType] = tick()
-            notify("Potions", (K.POTION_NAMES[potionType] or potionType) .. " was not thrown: not found or the move failed")
+            notify("Potions", (K.POTION_NAMES[potionType] or potionType) .. " was not thrown: " .. (why[potionType] or "unknown reason"))
         end
     end
+    if #stuck > 0 then notify("Potions", "Could not put every hotbar item back, check your hotbar") end
     potionBusy = false
 end
 
@@ -3137,7 +3328,7 @@ local function finishXbow(job)
     if Hands.using and (Hands.using.kind == "crossbow" or Hands.using.kind == "bow") then pcall(Hands.stopUsing, false) end
     if u116_queue and Hands.inv.selected ~= job.prevSlot then u116_queue.select = job.prevSlot end
     xbowJob = nil
-    task.delay(0.5, ensureCartStock)
+    task.delay(0.15, ensureCartStock)
 end
 
 local function onXbowTick(state)
@@ -3191,7 +3382,7 @@ local function onXbowTick(state)
         end
         if not ready then
             job.waited = (job.waited or 0) + 1
-            if job.waited > 30 then
+            if job.waited > 20 then
                 notify("Xbow Cart", "The rail did not place")
                 finishXbow(job)
             end
@@ -3204,7 +3395,8 @@ local function onXbowTick(state)
         u116_queue.uses = (u116_queue.uses or 0) + 1
         job.idx = job.idx + 1
         job.waited = 0
-        job.nextTick = tick + K.XBOW_STEP_TICKS
+        -- the fire needs a moment to appear before the shot goes, every other step keeps the delay from the slider
+        job.nextTick = tick + (step.fire and math.max(K.XBOW_STEP_TICKS, 4) or K.XBOW_STEP_TICKS)
     elseif step.kind == "draw" then
         -- insta cart: normal bow, hold use for K.INSTA_DRAW seconds, release aimed at the cart
         if not job.drawStart then
@@ -3648,49 +3840,67 @@ function AUTO.catch(state)
     end
 end
 
--- Potions, tick side: one potion per tick, select + silent aim at your own feet + use, then confirm the stack went down
-function K.potionTick(state)
-    local job = K.potionJob
+-- Breach Swap | your own attack tap arms it. After the delay from the scale (5 is 0.5s, 10 is about 4s, never under 0.2s)
+-- and only while you are in the air, a jump is enough and no height is needed, it hits with the Breach mace, then swaps to
+-- the sword and lands a crit.
+K.breachScale = 5
+K.breachJob = nil
+
+function K.breachDelay()
+    return math.max(0.2, 0.5 * 2 ^ ((K.breachScale - 5) * 0.6))
+end
+
+-- runs first in every tick, so an attack already queued at that point is your own tap
+function K.breachArm(state)
+    if not Cfg.BreachSwap or K.breachJob or not u116_queue then return end
+    if (u116_queue.attacks or 0) <= 0 then return end
+    K.breachJob = {stage = "wait", at = os.clock() + K.breachDelay(), started = os.clock()}
+end
+
+function K.breachTick(state)
+    local job = K.breachJob
     if not job then return end
-    if not state or not isAlive() or not u116_queue or os.clock() - job.started > 5 then
-        K.potionJob = nil
-        return
-    end
-    local item = job.items[job.idx]
-    if not item then
-        if job.prev and Hands.inv.selected ~= job.prev then u116_queue.select = job.prev end
-        K.potionJob = nil
-        return
-    end
-    if AUTO.busy() then return end
-    if job.sentAt then
-        local stack = Hands.inv.hotbar[item.slot]
-        local gone = stack == nil or stack.id ~= "splash_potion" or stack.potion ~= item.type or (stack.count or 1) < item.startCount
-        if gone then
-            item.done = true
-            job.idx = job.idx + 1
-            job.sentAt = nil
-            job.tries = 0
-        elseif os.clock() - job.sentAt > 0.35 then
-            job.sentAt = nil
-            job.tries = job.tries + 1
-            if job.tries >= 3 then
-                job.idx = job.idx + 1
-                job.tries = 0
-            end
+    if os.clock() - job.started > 12 then K.breachJob = nil return end
+    if os.clock() < job.at then return end
+    if not state or not isAlive() or not u116_queue or AUTO.busy() then return end
+    local eye = Controller.eye()
+    if not eye then K.breachJob = nil return end
+
+    if job.stage == "wait" then
+        if state.onGround then K.breachJob = nil return end
+        local maceSlot = K.breachMaceSlot()
+        local target = getClosestTarget(Config.REACH, 360)
+        if not maceSlot or not target then K.breachJob = nil return end
+        local _, aimYaw, aimPitch = getBestAimPointAndAngles(eye, target)
+        if Hands.inv.selected ~= maceSlot then u116_queue.select = maceSlot end
+        silentLook(aimYaw, aimPitch)
+        u116_queue.attacks = 1
+        if u224_targets then
+            table.clear(u224_targets)
+            table.insert(u224_targets, {look = Controller.look(), target = target})
         end
+        job.stage = "sword"
+        job.at = os.clock() + 0.05
+        job.id = target.id
         return
     end
-    local stack = Hands.inv.hotbar[item.slot]
-    if not isPotion(stack, item.type) then
-        job.idx = job.idx + 1
-        return
+
+    local swordSlot = K.slotForId(Cfg.AuraWeapon) or getBestSwordSlot()
+    local target = nil
+    for _, t in ipairs(World.targets()) do
+        if t.id == job.id then target = t break end
     end
-    item.startCount = stack.count or 1
-    if Hands.inv.selected ~= item.slot then u116_queue.select = item.slot end
-    silentLook(Controller.yaw, -math.rad(80))
-    u116_queue.uses = u116_queue.uses + 1
-    job.sentAt = os.clock()
+    K.breachJob = nil
+    if not swordSlot or not target then return end
+    local _, aimYaw, aimPitch = getBestAimPointAndAngles(eye, target)
+    if Hands.inv.selected ~= swordSlot then u116_queue.select = swordSlot end
+    K.critSpoof(state)
+    silentLook(aimYaw, aimPitch)
+    u116_queue.attacks = 1
+    if u224_targets then
+        table.clear(u224_targets)
+        table.insert(u224_targets, {look = Controller.look(), target = target})
+    end
 end
 
 -- Auto Escape Cobweb | stuck in a web: find a water bucket, park it on the hotbar if it is in the inventory, aim at your
@@ -3800,17 +4010,20 @@ table.insert(Controller.beforeTick, 6, AUTO.pearl)
 table.insert(Controller.beforeTick, 7, AUTO.gapple)
 table.insert(Controller.beforeTick, 8, AUTO.web)
 table.insert(Controller.beforeTick, 9, AUTO.catch)
-table.insert(Controller.beforeTick, 9, K.potionTick)
+table.insert(Controller.beforeTick, 9, K.breachTick)
+table.insert(Controller.beforeTick, 1, K.breachArm)
+table.insert(Controller.beforeTick, 9, K.potionAimTick)
 table.insert(Controller.beforeTick, 9, AUTO.escape)
 
 local AURA = {}
 
 function AURA.pick(eye)
     local best, bestScore = nil, nil
+    local reach = Config.REACH
     for _, t in ipairs(World.targets()) do
         local aimDir = getBestAimPointAndAngles(eye, t)
         local hitDist = World.rayBox(eye, aimDir, t.feet, t.height, 0, t.width)
-        if hitDist and hitDist <= Config.REACH then
+        if hitDist and hitDist <= reach then
             local wall = World.blockRay(eye, aimDir, hitDist, {"Solid"})
             if not wall or wall.dist >= hitDist then
                 local hp = t.model and t.model:GetAttribute("Health")
@@ -3823,6 +4036,24 @@ function AURA.pick(eye)
 end
 
 -- enemy inside reach: the aura is about to hit, so a sword may be equipped
+-- what a crit needs in the attack snapshot: falling, off the ground, not sprinting, moving down
+function K.critSpoof(state)
+    state.fallDistance = math.max(state.fallDistance, 0.3)
+    state.onGround = false
+    state.sprinting = false
+    local v = state.vel
+    if v and v.Y > -0.1 then state.vel = Vector3.new(v.X, -0.1, v.Z) end
+end
+
+-- Breach Swap | the mace that carries the Breach enchant goes first, then straight to the sword with a crit
+function K.breachMaceSlot()
+    for i = 1, 9 do
+        local st = Hands.inv.hotbar[i]
+        if st and tostring(st.id):find("mace") and st.ench and st.ench.breach then return i end
+    end
+    return nil
+end
+
 function K.slotForId(id)
     for i = 1, 9 do
         local st = Hands.inv.hotbar[i]
@@ -3831,8 +4062,61 @@ function K.slotForId(id)
     return nil
 end
 
+-- reach: Config.REACH is the base, the game's own REACH_LENIENCY is the most the server forgives, a spear reaches def.maxReach.
+K.extraReach = 0
+K.REACH_CAP = Config.REACH + Config.REACH_LENIENCY
+
+function K.reach(base)
+    return math.min((base or Config.REACH) + K.extraReach, K.REACH_CAP)
+end
+
+function K.maceMode()
+    return Cfg.AutoMace or elytraTargetId ~= nil
+end
+
+-- Hitbox Expander | separate from Kill Aura, it only acts on your own taps. When your look misses every real hitbox but
+-- crosses an enlarged one inside reach, the swing is silent-aimed at that player's real body so the hit lands on them.
+K.hitboxOn = false
+K.hitboxSize = math.min(0.5, 1.25)
+
+function K.hitboxAssist(state)
+    if not K.hitboxOn or not u116_queue or (u116_queue.attacks or 0) <= 0 or not isAlive() then return end
+    local eye = Controller.eye()
+    if not eye then return end
+    local held = Hands.held()
+    local def = held and Items.def(held)
+    local reach = K.reach((def and def.kind == "spear" and def.maxReach) or Config.REACH)
+    local look = Controller.look()
+    local targets = World.targets()
+    for _, t in ipairs(targets) do
+        local d = World.rayBox(eye, look, t.feet, t.height, 0, t.width)
+        if d and d <= reach then return end
+    end
+    local best, bestDist = nil, nil
+    for _, t in ipairs(targets) do
+        local d = World.rayBox(eye, look, t.feet, t.height, math.min(K.hitboxSize, 1.25), t.width)
+        if d then
+            local aimDir = getBestAimPointAndAngles(eye, t)
+            local realDist = World.rayBox(eye, aimDir, t.feet, t.height, 0, t.width)
+            if realDist and realDist <= reach then
+                local wall = World.blockRay(eye, aimDir, realDist, {"Solid"})
+                if (not wall or wall.dist >= realDist) and (not bestDist or d < bestDist) then
+                    best, bestDist = t, d
+                end
+            end
+        end
+    end
+    if not best then return end
+    local _, aimYaw, aimPitch = getBestAimPointAndAngles(eye, best)
+    silentLook(aimYaw, aimPitch)
+    if u224_targets then
+        table.clear(u224_targets)
+        table.insert(u224_targets, {look = Controller.look(), target = best})
+    end
+end
+
 function AURA.enemyClose()
-    return getClosestTarget(Config.REACH, 360) ~= nil
+    return getClosestTarget(Config.REACH, 360)
 end
 
 function AURA.tick(state)
@@ -3846,7 +4130,8 @@ function AURA.tick(state)
     local def = held and Items.def(held)
     local weapon = def and (def.kind == "sword" or def.kind == "axe" or def.kind == "spear" or def.kind == "mace" or def.kind == "trident")
     if not weapon then
-        if AURA.enemyClose() then
+        local near = AURA.enemyClose()
+        if near then
             local sw = K.slotForId(Cfg.AuraWeapon) or getBestSwordSlot()
             if sw and Hands.inv.selected ~= sw then u116_queue.select = sw end
         end
@@ -3879,6 +4164,7 @@ function AURA.tick(state)
 end
 
 table.insert(Controller.beforeTick, 9, AURA.tick)
+table.insert(Controller.beforeTick, 1, K.hitboxAssist)
 
 function MINI.stackAt(n)
     if n <= 9 then return Hands.inv.hotbar[n] end
@@ -4133,7 +4419,7 @@ unloadManeClient = function()
     connections = {}
     for _, list in ipairs({Controller.beforeTick, Controller.onTick}) do
         for i = #list, 1, -1 do
-            if list[i] == onPreTick or list[i] == onPostTick or list[i] == onShieldTick or list[i] == onElytraChainTick or list[i] == onXbowTick or list[i] == onTotemTick or list[i] == AUTO.pearl or list[i] == AUTO.gapple or list[i] == AUTO.web or list[i] == AUTO.catch or list[i] == K.potionTick or list[i] == AUTO.escape or list[i] == AURA.tick then table.remove(list, i) end
+            if list[i] == onPreTick or list[i] == onPostTick or list[i] == onShieldTick or list[i] == onElytraChainTick or list[i] == onXbowTick or list[i] == onTotemTick or list[i] == AUTO.pearl or list[i] == AUTO.gapple or list[i] == AUTO.web or list[i] == AUTO.catch or list[i] == K.breachTick or list[i] == K.breachArm or list[i] == K.potionAimTick or list[i] == K.hitboxAssist or list[i] == AUTO.escape or list[i] == AURA.tick then table.remove(list, i) end
         end
     end
     stopElytraChain()
@@ -4162,12 +4448,332 @@ unloadManeClient = function()
     if K.webGui then K.webGui:Destroy() end
     if K.catchGui then K.catchGui:Destroy() end
     if K.maceSound then K.maceSound:Destroy() end
+    if K.music then K.music:Destroy() end
+    if K.vizClear then K.vizClear() end
     if K.instaGui then K.instaGui:Destroy() end
     if K.akRestore then pcall(K.akRestore) end
     pcall(function() Window:Destroy() end)
     env.ManeClientUnload = nil
 end
 env.ManeClientUnload = unloadManeClient
+
+-- Impact frames | when a mace hit takes 10 or more health off the target, the star flashes on screen for 0.2s
+K.IMPACT_FOLDER = "Maneclient_images"
+K.IMPACT_FILE = "Maneclient_images/impact_star.png"
+K.IMPACT_B64 = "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"
+K.impactOn = false
+K.impactWatch = nil
+K.impactBusy = false
+
+function K.ensureImpactImage()
+    if not (makefolder and isfolder and isfile and writefile) then return nil end
+    pcall(function()
+        if not isfolder(K.IMPACT_FOLDER) then makefolder(K.IMPACT_FOLDER) end
+    end)
+    if not isfile(K.IMPACT_FILE) then
+        pcall(function() writefile(K.IMPACT_FILE, K.b64decode(K.IMPACT_B64)) end)
+    end
+    return isfile(K.IMPACT_FILE) and K.IMPACT_FILE or nil
+end
+
+function K.noteMaceHit(target)
+    if not K.impactOn or not target or not target.model then return end
+    local hp = target.model:GetAttribute("Health")
+    if type(hp) ~= "number" then return end
+    K.impactWatch = {model = target.model, hp = hp, at = os.clock()}
+end
+
+function K.showImpact()
+    if K.impactBusy then return end
+    K.impactBusy = true
+    task.spawn(function()
+        pcall(function()
+            local path = K.ensureImpactImage()
+            local gui = Instance.new("ScreenGui")
+            gui.Name = "ManeImpact"
+            gui.IgnoreGuiInset = true
+            gui.ResetOnSpawn = false
+            gui.DisplayOrder = 999
+            gui.Parent = LP:WaitForChild("PlayerGui")
+            local flash = Instance.new("Frame")
+            flash.Size = UDim2.fromScale(1, 1)
+            flash.BackgroundColor3 = Color3.new(0, 0, 0)
+            flash.BackgroundTransparency = 0.45
+            flash.BorderSizePixel = 0
+            flash.Parent = gui
+            local star = Instance.new("ImageLabel")
+            star.AnchorPoint = Vector2.new(0.5, 0.5)
+            star.Position = UDim2.fromScale(0.5, 0.5)
+            star.SizeConstraint = Enum.SizeConstraint.RelativeYY
+            star.Size = UDim2.fromScale(0.45, 0.45)
+            star.BackgroundTransparency = 1
+            star.ImageColor3 = Color3.new(1, 1, 1)
+            if path and getcustomasset then star.Image = getcustomasset(path) end
+            star.Parent = gui
+            local info = TweenInfo.new(0.2, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+            local TweenService = game:GetService("TweenService")
+            TweenService:Create(star, info, {Size = UDim2.fromScale(1.1, 1.1), Rotation = 25, ImageTransparency = 1}):Play()
+            TweenService:Create(flash, info, {BackgroundTransparency = 1}):Play()
+            task.wait(0.22)
+            gui:Destroy()
+        end)
+        K.impactBusy = false
+    end)
+end
+
+track(RunService.Heartbeat:Connect(function()
+    local watch = K.impactWatch
+    if not watch then return end
+    if os.clock() - watch.at > 0.8 then
+        K.impactWatch = nil
+        return
+    end
+    local now = watch.model.Parent and watch.model:GetAttribute("Health") or nil
+    if type(now) == "number" then
+        if watch.hp - now >= 10 then
+            K.impactWatch = nil
+            K.showImpact()
+        end
+    elseif not watch.model.Parent and watch.hp >= 10 then
+        K.impactWatch = nil
+        K.showImpact()
+    end
+end))
+
+VisualTab:Toggle({
+    Title = "Impact Frames",
+    Desc = "A mace hit that takes 10 or more health flashes a star on screen for 0.2s.",
+    Default = false,
+    Callback = function(val)
+        K.impactOn = val
+        if val then task.spawn(K.ensureImpactImage) else K.impactWatch = nil end
+    end,
+})
+
+-- Texture packs | the same two on/off switches the game's own Texture Packs card flips: Settings.options[key] plus Settings.save().
+-- They only change what you see and hear.
+do
+    local okSettings, gameSettings = pcall(resolveModule, Client, "Core.Settings")
+    if okSettings and type(gameSettings) == "table" and type(gameSettings.options) == "table"
+        and type(gameSettings.save) == "function" then
+        local function packToggle(title, desc, key)
+            VisualTab:Toggle({
+                Title = title,
+                Desc = desc,
+                Default = gameSettings.options[key] == true,
+                Callback = function(val)
+                    if gameSettings.options[key] ~= val then
+                        gameSettings.options[key] = val
+                        pcall(gameSettings.save)
+                    end
+                end,
+            })
+        end
+        packToggle("Owner's Pack", "Dark hotbar, inventory and buttons, purple hearts, selection and particles, and the pack's item images. Only you see it.", "indozePack")
+        packToggle("Enhanced Hit Sounds", "Replaces the sound you hear when a player gets hurt. Only you hear it.", "hitSoundPack")
+    else
+        warn("[maneclient] texture packs: the game's Settings module was not found")
+    end
+end
+
+-- Hitbox boxes | white is the real hitbox, red is the enlarged one while the Hitbox Expander is on
+K.vizOn = false
+K.vizBoxes = {}
+
+function K.vizClear()
+    for id, entry in pairs(K.vizBoxes) do
+        entry.real:Destroy()
+        entry.big:Destroy()
+        K.vizBoxes[id] = nil
+    end
+end
+
+function K.vizMake(color, transparency)
+    local box = Instance.new("BoxHandleAdornment")
+    box.Adornee = workspace.Terrain
+    box.AlwaysOnTop = true
+    box.ZIndex = 1
+    box.Color3 = color
+    box.Transparency = transparency
+    box.Parent = workspace.Terrain
+    return box
+end
+
+track(RunService.Heartbeat:Connect(function()
+    if not K.vizOn then
+        if next(K.vizBoxes) then K.vizClear() end
+        return
+    end
+    local seen = {}
+    local grow = K.hitboxOn and math.min(K.hitboxSize, 1.25) or 0
+    local ok = pcall(function()
+        for _, t in ipairs(World.targets()) do
+            seen[t.id] = true
+            local entry = K.vizBoxes[t.id]
+            if not entry then
+                entry = {real = K.vizMake(Color3.new(1, 1, 1), 0.65), big = K.vizMake(Color3.fromRGB(255, 60, 60), 0.8)}
+                K.vizBoxes[t.id] = entry
+            end
+            local w, h = t.width, t.height
+            local center = (t.feet + Vector3.new(0, h / 2, 0)) * Config.BLOCK
+            entry.real.CFrame = CFrame.new(center)
+            entry.real.Size = Vector3.new(w, h, w) * Config.BLOCK
+            entry.big.Visible = grow > 0
+            entry.big.CFrame = CFrame.new(center)
+            entry.big.Size = Vector3.new(w + 2 * grow, h + 2 * grow, w + 2 * grow) * Config.BLOCK
+        end
+    end)
+    for id, entry in pairs(K.vizBoxes) do
+        if not seen[id] or not ok then
+            entry.real:Destroy()
+            entry.big:Destroy()
+            K.vizBoxes[id] = nil
+        end
+    end
+end))
+
+VisualTab:Toggle({
+    Title = "Show Hitboxes",
+    Desc = "Draws a box around every enemy. White is the real hitbox, red is the enlarged one while the Hitbox Expander is on.",
+    Default = false,
+    Callback = function(val)
+        K.vizOn = val
+    end,
+})
+
+-- Music | drop mp3 or ogg files into the manemusic folder of your executor workspace, pick one, play it, loop it
+K.MUSIC_FOLDER = "manemusic"
+K.music = nil
+K.musicLoop = false
+K.musicVolume = 0.5
+K.musicChoice = nil
+
+if makefolder and isfolder then
+    pcall(function()
+        if not isfolder(K.MUSIC_FOLDER) then makefolder(K.MUSIC_FOLDER) end
+    end)
+end
+
+function K.musicFiles()
+    local names = {}
+    if listfiles and isfolder and isfolder(K.MUSIC_FOLDER) then
+        local ok, paths = pcall(listfiles, K.MUSIC_FOLDER)
+        if ok then
+            for _, path in ipairs(paths) do
+                local name = tostring(path):match("([^/\\]+)$")
+                local lower = name and name:lower()
+                if lower and (lower:match("%.mp3$") or lower:match("%.ogg$") or lower:match("%.mp4$")
+                    or lower:match("%.wav$") or lower:match("%.m4a$")) then
+                    table.insert(names, name)
+                end
+            end
+        end
+    end
+    table.sort(names)
+    if #names == 0 then names = {"(no files in manemusic)"} end
+    return names
+end
+
+function K.stopMusic()
+    if K.music then
+        K.music:Destroy()
+        K.music = nil
+    end
+end
+
+function K.playMusic()
+    local name = K.musicChoice
+    if not name or name:sub(1, 1) == "(" then
+        notify("Music", "Put an mp3 or ogg file in the manemusic folder, then press Refresh")
+        return
+    end
+    if not (getcustomasset and isfile) then
+        notify("Music", "This executor cannot load custom files")
+        return
+    end
+    local path = K.MUSIC_FOLDER .. "/" .. name
+    if not isfile(path) then
+        notify("Music", "File not found: " .. name)
+        return
+    end
+    K.stopMusic()
+    task.spawn(function()
+        local snd = Instance.new("Sound")
+        snd.Name = "ManeMusic"
+        snd.SoundId = getcustomasset(path)
+        snd.Volume = K.musicVolume
+        snd.Looped = K.musicLoop
+        snd.Parent = game:GetService("SoundService")
+        K.music = snd
+        snd:Play()
+        -- a custom file can report IsLoaded late or never, TimeLength rises above 0 once it has decoded
+        local waited = 0
+        while K.music == snd and not (snd.IsLoaded or snd.TimeLength > 0 or snd.IsPlaying) and waited < 6 do
+            task.wait(0.1)
+            waited = waited + 0.1
+        end
+        if K.music ~= snd then return end
+        if not (snd.IsLoaded or snd.TimeLength > 0 or snd.IsPlaying) then
+            local ext = name:lower():match("%.(%w+)$") or "file"
+            notify("Music", "Roblox could not decode " .. name .. " (." .. ext .. "). Check that the file is a real mp3 or ogg and not empty or renamed")
+            K.stopMusic()
+        end
+    end)
+end
+
+MusicTab:Paragraph({
+    Title = "manemusic",
+    Desc = "Put mp3 or ogg files in the manemusic folder of your executor workspace. Roblox cannot play mp4, so convert it to mp3 first.",
+})
+
+K.musicDropdown = MusicTab:Dropdown({
+    Title = "Track",
+    Desc = "Files found in the manemusic folder.",
+    Values = K.musicFiles(),
+    Value = K.musicFiles()[1],
+    Callback = function(name)
+        if type(name) == "string" then K.musicChoice = name end
+    end,
+})
+K.musicChoice = K.musicFiles()[1]
+
+MusicTab:Button({
+    Title = "Play",
+    Callback = function() K.playMusic() end,
+})
+
+MusicTab:Button({
+    Title = "Stop",
+    Callback = function() K.stopMusic() end,
+})
+
+MusicTab:Toggle({
+    Title = "Loop",
+    Desc = "Plays the song again when it ends.",
+    Default = false,
+    Callback = function(val)
+        K.musicLoop = val
+        if K.music then K.music.Looped = val end
+    end,
+})
+
+MusicTab:Slider({
+    Title = "Volume",
+    Step = 1,
+    Value = {Min = 0, Max = 100, Default = 50},
+    Callback = function(val)
+        K.musicVolume = val / 100
+        if K.music then K.music.Volume = K.musicVolume end
+    end,
+})
+
+MusicTab:Button({
+    Title = "Refresh List",
+    Callback = function()
+        pcall(function() K.musicDropdown:Refresh(K.musicFiles()) end)
+    end,
+})
+
 
 -- Autosave | always on, no toggle: every switch, slider, dropdown and input by tab and title, the potion picks and
 -- the position of every floating button go to ManeClient/autosave.json and come back on the next launch
