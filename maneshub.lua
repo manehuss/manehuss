@@ -365,12 +365,12 @@ local function onPreTick(state)
     end
 
     if not Cfg.AutoMace and not elytraTargetId and not K.triTargetId then return end
-    local reach = Config.REACH
+    local reach = K.reach and K.reach(Config.REACH) or Config.REACH
     local hasMace = getBestMaceSlot(state.fallDistance) ~= nil
     if not hasMace then return end
 
     if Cfg.MaceElytraDive and state.gliding and state.fallDistance > 2.0 then
-        local diveTarget = getClosestTarget(reach + 2.5, 360)
+        local diveTarget = getClosestTarget(reach + (K.DIVE_LEAD or 2.5), 360)
         if diveTarget then
             if swapChestArmor(false, true) then return end
         end
@@ -481,8 +481,8 @@ end
 
 
 local EL = {
-    height = 9,
-    maxRockets = 1,
+    height = 14,
+    maxRockets = 2,
     swapRange = 16,
     climbPitch = math.rad(60),
     pickRange = 200,
@@ -533,6 +533,7 @@ end
 
 K.netStateOrig = Net.state
 K.netStateHook = function(p)
+    if K.smallHit and not K.unloaded and type(p) == "table" then p.spin = math.max(p.spin or 0, 2) end
     local h = K.head
     if K.headOn and not K.headDead and h and type(p) == "table" and typeof(p.l) == "Vector3" and h.tick ~= Controller.tickCount then
         local w = K.headWeight()
@@ -735,6 +736,7 @@ local function onElytraChainTick(state)
 
     if EL.phase == "aim" then
         chainLook(aimYaw, aimPitch)
+        if dist3 <= K.STRIKE_RANGE then K.govern(state, K.STRIKE_CAP) end
         if not wearingElytra then
             swapChestArmor(true, false)
             return
@@ -746,7 +748,7 @@ local function onElytraChainTick(state)
             end
             return
         end
-        if not rocketActive and EL.aimRockets < EL.aimRocketsMax and tick - EL.lastFirework >= 8 then
+        if not rocketActive and dist3 > K.STRIKE_RANGE and EL.aimRockets < EL.aimRocketsMax and tick - EL.lastFirework >= 8 then
             if chainFire(tick) then EL.aimRockets = EL.aimRockets + 1 end
         end
         if dist3 <= EL.swapRange then EL.phase = "strike" end
@@ -754,11 +756,12 @@ local function onElytraChainTick(state)
     end
 
     chainLook(aimYaw, aimPitch)
+    if dist3 <= K.STRIKE_RANGE then K.govern(state, K.STRIKE_CAP) end
     if dist3 > EL.swapRange + 12 then
         EL.phase = "aim"
         return
     end
-    if state.gliding and wearingElytra and not rocketActive and EL.aimRockets < EL.aimRocketsMax and tick - EL.lastFirework >= 8 then
+    if state.gliding and wearingElytra and not rocketActive and dist3 > K.STRIKE_RANGE and EL.aimRockets < EL.aimRocketsMax and tick - EL.lastFirework >= 8 then
         if chainFire(tick) then EL.aimRockets = EL.aimRockets + 1 end
     end
     if wearingElytra and swapChestArmor(false, false) then EL.swapTick = tick end
@@ -799,6 +802,7 @@ local function doLunge()
             Hands.select(spearSlot)
             Input.setVirtual("attack", true)
             Input.setVirtual("attack", false)
+            if K.lungeFx then K.lungeFx() end
             task.wait(K.lunge_speed)
             Hands.select(windSlot)
         end)
@@ -1083,12 +1087,14 @@ local function createESP(player)
     rowLayout.Parent = row
 
     local nameLabel = espLine(stack, 4, 14, true)
+    local wantedLabel = espLine(stack, 5, 13, true)
 
     activeESP[player] = holder
     espParts[player] = {
         head = head,
         scale = scale,
         nameLabel = nameLabel,
+        wantedLabel = wantedLabel,
         role = role,
         rolePill = rolePill,
         heartsRow = heartsRow,
@@ -1331,9 +1337,9 @@ stopElytraChain = function()
     if elyBtn then elyBtn.Text = "ELY MACE" end
 end
 
-local function startElytraChain()
+local function startElytraChain(forced)
     if not isAlive() then return end
-    local target = getClosestTarget(EL.pickRange, EL.pickCone)
+    local target = forced or getClosestTarget(EL.pickRange, EL.pickCone)
     if not target or not target.model then
         notify("Elytra Mace", "Look at a player first")
         return
@@ -3711,6 +3717,26 @@ local function startXbowCart()
     else
         side = Vector3.new(0, 0, toPlayer.Z >= 0 and 1 or -1)
     end
+    -- standing diagonal: the player side fire cell sits on the eye to cart line and blocks every aim point, so pick the
+    -- placeable side that is farthest from that line instead
+    local ax, az = math.abs(toPlayer.X), math.abs(toPlayer.Z)
+    if math.min(ax, az) > 0.55 * math.max(ax, az) then
+        local cartXZ = Vector3.new(hit.cell.X + 0.5, 0, hit.cell.Z + 0.5)
+        local eyeXZ = Vector3.new(eye.X, 0, eye.Z)
+        local ab = cartXZ - eyeXZ
+        local bestSide, bestScore = nil, -1
+        for _, cand in ipairs({Vector3.new(1, 0, 0), Vector3.new(-1, 0, 0), Vector3.new(0, 0, 1), Vector3.new(0, 0, -1)}) do
+            local center = cartXZ + cand
+            local ground = World.blockRay(Vector3.new(center.X, hit.cell.Y + 1.5, center.Z), Vector3.new(0, -1, 0), 1.2, {"Solid"})
+            local wall = World.blockRay(Vector3.new(cartXZ.X, hit.cell.Y + 1.5, cartXZ.Z), cand, 0.9, {"Solid"})
+            if ground and not wall then
+                local t = math.clamp((center - eyeXZ):Dot(ab) / math.max(ab:Dot(ab), 1e-6), 0, 1)
+                local score = (center - (eyeXZ + ab * t)).Magnitude
+                if score > bestScore then bestSide, bestScore = cand, score end
+            end
+        end
+        if bestSide then side = bestSide end
+    end
     lastCartSlot = cartSlot
     xbowJob = {
         steps = steps,
@@ -4664,9 +4690,9 @@ function K.esStop(msg)
     if msg then notify("Elytra Spear", msg) end
 end
 
-function K.esStart()
+function K.esStart(forced)
     if not isAlive() then return end
-    local target = getClosestTarget(EL.pickRange, EL.pickCone)
+    local target = forced or getClosestTarget(EL.pickRange, EL.pickCone)
     if not target or not target.model then
         notify("Elytra Spear", "Look at a player first")
         return
@@ -4778,6 +4804,7 @@ function K.esTick(state)
 
     -- charge: spear in hand, use held, aimed at the target
     chainLook(aimYaw, aimPitch)
+    K.govern(state, K.SPEAR_CAP)
     if pendingRestoreSlot ~= nil or AUTO.busy() then return end
     if Hands.inv.selected ~= spearSlot then
         u116_queue.select = spearSlot
@@ -4813,14 +4840,20 @@ CombatTab:Toggle({
 
 SettingsTab:Section({ Title = "Buttons" })
 
--- Hide All Buttons | turns every floating button off and keeps what each one was; turning it off puts them all back as they were
+-- Hide All Buttons | every floating button goes fully transparent but stays exactly where it is, so a tap or drag on its spot
+-- still works. Nothing is moved or reset. Turning it off puts the look back.
 K.btnHidden = false
-K.btnSaved = {}
+K.btnVis = setmetatable({}, {__mode = "k"})
 
-function K.allBtnGuis()
-    local list = {potionFloatGui}
-    for _, reg in pairs(K.floatReg) do table.insert(list, reg.gui) end
-    for _, kb in ipairs(keybindData) do table.insert(list, kb.gui) end
+function K.allBtns()
+    local list = {potionFloatBtn}
+    for _, reg in pairs(K.floatReg) do table.insert(list, reg.btn) end
+    for _, kb in ipairs(keybindData) do
+        if kb.gui then
+            local b = kb.gui:FindFirstChildOfClass("TextButton")
+            if b then table.insert(list, b) end
+        end
+    end
     return list
 end
 
@@ -4838,44 +4871,59 @@ function K.btnResetPositions()
         end
     end
     pcall(persistKeybinds)
+    pcall(K.btnClampAll)
     K.autosaveDirty = true
+end
+
+function K.btnVisSet(btn, hide)
+    if not btn or not btn.Parent then return end
+    local items = {btn}
+    for _, d in ipairs(btn:GetDescendants()) do table.insert(items, d) end
+    for _, o in ipairs(items) do
+        local props
+        if o:IsA("TextButton") or o:IsA("TextLabel") then
+            props = {"BackgroundTransparency", "TextTransparency", "TextStrokeTransparency"}
+        elseif o:IsA("ImageLabel") or o:IsA("ImageButton") then
+            props = {"BackgroundTransparency", "ImageTransparency"}
+        elseif o:IsA("Frame") then
+            props = {"BackgroundTransparency"}
+        elseif o:IsA("UIStroke") then
+            props = {"Transparency"}
+        end
+        if props then
+            local saved = K.btnVis[o]
+            if hide then
+                if not saved then
+                    saved = {}
+                    for _, pr in ipairs(props) do saved[pr] = o[pr] end
+                    K.btnVis[o] = saved
+                end
+                for _, pr in ipairs(props) do o[pr] = 1 end
+            elseif saved then
+                for pr, v in pairs(saved) do o[pr] = v end
+                K.btnVis[o] = nil
+            end
+        end
+    end
 end
 
 function K.btnHideSet(on)
     K.btnHidden = on
-    local list = K.allBtnGuis()
-    for i = 1, #list do
-        local g = list[i]
-        if g and g.Parent then
-            if on then
-                if K.btnSaved[g] == nil then K.btnSaved[g] = g.Enabled end
-                g.Enabled = false
-            elseif K.btnSaved[g] ~= nil then
-                g.Enabled = K.btnSaved[g]
-            end
-        end
-    end
-    if not on then
-        K.btnSaved = {}
-        K.btnResetPositions()
-    end
+    for _, b in ipairs(K.allBtns()) do pcall(K.btnVisSet, b, on) end
 end
 
-track(game:GetService("RunService").Heartbeat:Connect(function()
-    if not K.btnHidden then return end
-    local list = K.allBtnGuis()
-    for i = 1, #list do
-        local g = list[i]
-        if g and g.Parent and g.Enabled then
-            K.btnSaved[g] = true
-            g.Enabled = false
+task.spawn(function()
+    while not K.unloaded do
+        task.wait(0.2)
+        if K.btnHidden then
+            for _, b in ipairs(K.allBtns()) do pcall(K.btnVisSet, b, true) end
         end
     end
-end))
+end)
 
 SettingsTab:Toggle({
     Title = "Hide All Buttons",
-    Desc = "Removes every floating button from the screen. Turning it off brings each one back and puts every button at its default spot.",
+    Desc = "Makes every floating button invisible but leaves it where you put it, so you can still tap and drag it. Turning it off shows them again. Nothing is reset.",
     Default = false,
     Callback = function(val)
         K.btnHideSet(val)
@@ -4960,9 +5008,9 @@ function K.triStop(msg)
     if msg then notify("Trident Smash", msg) end
 end
 
-function K.triStart()
+function K.triStart(forced)
     if not isAlive() then return end
-    local target = getClosestTarget(EL.pickRange, EL.pickCone)
+    local target = forced or getClosestTarget(EL.pickRange, EL.pickCone)
     if not target or not target.model then
         notify("Trident Smash", "Look at a player first")
         return
@@ -5209,6 +5257,8 @@ K.boostSwapBack = true
 K.boostLocked = false
 K.boostGround = 0
 K.boostLastJump = -100
+K.boostPct = 100
+K.BOOST_MAX = 4
 
 function K.boostSet(on)
     if on == K.boostOn then return end
@@ -5233,7 +5283,13 @@ function K.boostTick(state)
     end
     K.boostGround = 0
     if state.gliding then
+        if K.govOn and Cfg.AutoMace and getClosestTarget(K.STRIKE_RANGE, 360) then return end
         state.rocketTicks = math.max(state.rocketTicks or 0, 2)
+        if K.boostPct > 100 then
+            local extra = (K.boostPct - 100) / 100 * 0.15
+            local nv = state.vel + Controller.look() * extra
+            if nv.Magnitude <= K.BOOST_MAX then state.vel = nv end
+        end
         return
     end
     if not wearing then
@@ -5294,6 +5350,16 @@ MainTab:Toggle({
     end,
 })
 
+MainTab:Slider({
+    Title = "Elytra Boost Speed (percent)",
+    Desc = "100 is the plain firework thrust, 1.5 blocks a tick. Above that adds extra forward speed along your camera while you glide, capped at 4 blocks a tick.",
+    Step = 5,
+    Value = {Min = 100, Max = 300, Default = 100},
+    Callback = function(val)
+        K.boostPct = val
+    end,
+})
+
 MainTab:Toggle({
     Title = "Boost Swaps Chestplate Back",
     Desc = "After about half a second on the ground, Elytra Boost puts your chestplate back on.",
@@ -5339,6 +5405,861 @@ SettingsTab:Toggle({
     Default = false,
     Callback = function(val)
         K.boostWhenOut = val
+    end,
+})
+
+-- Button placement | the old defaults (-510, -830, -910 pixels from the right edge) sat off the screen on narrow viewports, that is
+-- why FLY did not show for some players. Anything off screen is moved into rows above the main row, and so is its default.
+function K.btnClampAll()
+    local cam = workspace.CurrentCamera
+    local vx = cam and cam.ViewportSize.X or 800
+    local cols = math.max(1, math.floor((vx - 100) / 80))
+    local names = {}
+    for name in pairs(K.floatReg) do table.insert(names, name) end
+    table.sort(names)
+    local n = 0
+    local function off(pos)
+        return pos.X.Scale == 1 and (vx + pos.X.Offset) < 8
+    end
+    for _, name in ipairs(names) do
+        local reg = K.floatReg[name]
+        local defOff = reg.def and off(reg.def)
+        local curOff = off(reg.btn.Position)
+        if defOff or curOff then
+            local col, row = n % cols, math.floor(n / cols) + 1
+            local fresh = UDim2.new(1, -90 - col * 80, 0.5, -row * 80)
+            if defOff then reg.def = fresh end
+            if curOff then reg.btn.Position = fresh end
+            n = n + 1
+        end
+    end
+    if n > 0 then K.autosaveDirty = true end
+end
+
+-- Target Whole Server | picks a random one of the three closest players (bounty players first), runs the chosen method on them
+-- until they are dead, then moves on to the next. Whitelisted players are never picked.
+K.srvOn = false
+K.srvMethod = "Elytra Spear"
+K.srvLast = 0
+K.srvFails = 0
+K.srvMethods = {"Elytra Spear", "Trident Mace", "Elytra Mace"}
+
+function K.srvActive()
+    return K.esTarget ~= nil or K.triTargetId ~= nil or elytraTargetId ~= nil
+end
+
+function K.srvPick()
+    local st = Controller.state
+    if not st then return nil end
+    local list = {}
+    for _, t in ipairs(World.targets()) do
+        if t.model and t.feet then table.insert(list, {t = t, d = (t.feet - st.pos).Magnitude}) end
+    end
+    if #list == 0 then return nil end
+    table.sort(list, function(x, y) return x.d < y.d end)
+    for _, e in ipairs(list) do
+        if K.bountyOfModel and K.bountyOfModel(e.t.model) then return e.t end
+    end
+    return list[math.random(1, math.min(3, #list))].t
+end
+
+function K.srvStart(t)
+    if K.srvMethod == "Trident Mace" then
+        K.triStart(t)
+    elseif K.srvMethod == "Elytra Mace" then
+        startElytraChain(t)
+    else
+        K.esStart(t)
+    end
+end
+
+task.spawn(function()
+    while not K.unloaded do
+        task.wait(0.5)
+        if K.srvOn and isAlive() and not K.srvActive() and os.clock() - K.srvLast >= 1 then
+            local t = K.srvPick()
+            if t then
+                K.srvLast = os.clock()
+                pcall(K.srvStart, t)
+                if K.srvActive() then
+                    K.srvFails = 0
+                else
+                    K.srvFails = K.srvFails + 1
+                    K.srvLast = os.clock() + 3
+                    if K.srvFails >= 3 then
+                        K.srvOn = false
+                        notify("Target Whole Server", "Stopped, the method could not start. Check the hotbar for it.")
+                    end
+                end
+            end
+        end
+    end
+end)
+
+CombatTab:Section({ Title = "Target Whole Server" })
+
+CombatTab:Toggle({
+    Title = "Target Whole Server",
+    Desc = "Picks a random one of the closest players and goes at them with the method below until they die, then the next one. Turn it off before using a method button by hand.",
+    Default = false,
+    Callback = function(val)
+        K.srvOn = val
+        K.srvFails = 0
+        if not val then
+            if K.esTarget then K.esStop(nil) end
+            if K.triTargetId then K.triStop(nil) end
+            if elytraTargetId then stopElytraChain() end
+        end
+    end,
+})
+
+CombatTab:Dropdown({
+    Title = "Server Target Method",
+    Desc = "Elytra Spear, Trident Mace or Elytra Mace.",
+    Values = K.srvMethods,
+    Value = "Elytra Spear",
+    Callback = function(val)
+        if type(val) == "string" then K.srvMethod = val end
+    end,
+})
+
+-- Bounty | only the owner role can place one. Entries live in the owner's saved file; a hosted JSON list (Bounty List URL)
+-- is how everyone else gets them. A player on the list who is in the server triggers a notification once.
+K.bounties = {}
+K.bountyRemote = {}
+K.bountyUrl = ""
+K.bountySeen = {}
+K.bountyForm = {who = "", reason = "", price = ""}
+
+do
+    local saved = loadFromFile("bounties")
+    if type(saved) == "table" then K.bounties = saved end
+    local savedUrl = loadFromFile("bountyurl")
+    if type(savedUrl) == "table" and type(savedUrl.url) == "string" then K.bountyUrl = savedUrl.url end
+end
+
+function K.bountyList()
+    local out = {}
+    for _, b in ipairs(K.bounties) do table.insert(out, b) end
+    for _, b in ipairs(K.bountyRemote) do table.insert(out, b) end
+    return out
+end
+
+function K.bountyMatchPlayer(b, plr)
+    if b.id and plr.UserId == b.id then return true end
+    if b.user then
+        local u = tostring(b.user):lower()
+        return plr.Name:lower() == u or plr.DisplayName:lower() == u
+    end
+    return false
+end
+
+function K.bountyOfModel(model)
+    if not model then return nil end
+    local n = model.Name:lower()
+    local dn = tostring(model:GetAttribute("DisplayName") or ""):lower()
+    for _, b in ipairs(K.bountyList()) do
+        if b.user then
+            local u = tostring(b.user):lower()
+            if u == n or u == dn then return b end
+        end
+        if b.id then
+            local plr = Players:GetPlayerByUserId(b.id)
+            if plr and plr.Name:lower() == n then return b end
+        end
+    end
+    return nil
+end
+
+function K.bountyFetch()
+    if K.bountyUrl == "" then return end
+    local ok, body = pcall(function() return game:HttpGet(K.bountyUrl, true) end)
+    if not ok or type(body) ~= "string" then return end
+    local okJ, data = pcall(EspHttp.JSONDecode, EspHttp, body)
+    if not okJ or type(data) ~= "table" then return end
+    local list = {}
+    for _, b in ipairs(data) do
+        if type(b) == "table" and (b.user or b.id) then
+            table.insert(list, {user = b.user, id = tonumber(b.id), reason = tostring(b.reason or ""), price = b.price ~= nil and tostring(b.price) or ""})
+        end
+    end
+    K.bountyRemote = list
+end
+
+task.spawn(function()
+    while not K.unloaded do
+        pcall(K.bountyFetch)
+        task.wait(60)
+    end
+end)
+
+task.spawn(function()
+    while not K.unloaded do
+        for _, plr in ipairs(Players:GetPlayers()) do
+            if plr ~= LP and not K.bountySeen[plr.UserId] then
+                for _, b in ipairs(K.bountyList()) do
+                    if K.bountyMatchPlayer(b, plr) then
+                        K.bountySeen[plr.UserId] = true
+                        notify("Bounty", plr.Name .. " is in the server. " .. tostring(b.price) .. " for: " .. tostring(b.reason) .. ". Attack him.")
+                        break
+                    end
+                end
+            end
+        end
+        task.wait(3)
+    end
+end)
+
+track(Players.PlayerRemoving:Connect(function(plr)
+    K.bountySeen[plr.UserId] = nil
+end))
+
+K.BountyTab = Window:Tab({
+    Title = "Bounty",
+    Icon = "target",
+})
+
+K.BountyTab:Section({ Title = "Bounty List" })
+
+K.BountyTab:Button({
+    Title = "Show Bounties",
+    Callback = function()
+        local list = K.bountyList()
+        if #list == 0 then
+            notify("Bounty", "No bounties")
+            return
+        end
+        for i = 1, math.min(#list, 8) do
+            local b = list[i]
+            notify("Bounty " .. i, tostring(b.user or b.id) .. " | " .. tostring(b.price) .. " | " .. tostring(b.reason))
+        end
+    end,
+})
+
+K.BountyTab:Button({
+    Title = "Attack Bounty Target",
+    Desc = "Starts the Server Target Method on the nearest bounty player in the server.",
+    Callback = function()
+        local best, bestD = nil, math.huge
+        local st = Controller.state
+        for _, t in ipairs(World.targets()) do
+            if t.model and st and K.bountyOfModel(t.model) then
+                local d = (t.feet - st.pos).Magnitude
+                if d < bestD then best, bestD = t, d end
+            end
+        end
+        if not best then
+            notify("Bounty", "No bounty player in range")
+            return
+        end
+        K.srvStart(best)
+    end,
+})
+
+K.BountyTab:Input({
+    Title = "Bounty List URL",
+    Desc = "A link to a JSON list the owner hosts, so every player gets the same bounties. Format: [{\"user\":\"name\",\"id\":123,\"reason\":\"why\",\"price\":5000}]",
+    Placeholder = "https://...",
+    Value = K.bountyUrl,
+    Callback = function(text)
+        K.bountyUrl = tostring(text or "")
+        saveToFile("bountyurl", {url = K.bountyUrl})
+        task.spawn(function() pcall(K.bountyFetch) end)
+    end,
+})
+
+if ROLE.isOwner() then
+    K.BountyTab:Section({ Title = "Place Bounty (owner)" })
+
+    K.BountyTab:Input({
+        Title = "Player",
+        Desc = "Username or user id.",
+        Placeholder = "username or id",
+        Value = "",
+        Callback = function(text)
+            K.bountyForm.who = tostring(text or "")
+        end,
+    })
+
+    K.BountyTab:Input({
+        Title = "Reason",
+        Placeholder = "reason",
+        Value = "",
+        Callback = function(text)
+            K.bountyForm.reason = tostring(text or "")
+        end,
+    })
+
+    K.BountyTab:Input({
+        Title = "Price",
+        Placeholder = "5000 or a Netherite set",
+        Value = "",
+        Callback = function(text)
+            K.bountyForm.price = tostring(text or "")
+        end,
+    })
+
+    K.BountyTab:Button({
+        Title = "Place Bounty",
+        Callback = function()
+            local f = K.bountyForm
+            local who = f.who:gsub("^%s+", "")
+            who = who:gsub("%s+$", "")
+            if who == "" or f.price:gsub("%s", "") == "" then
+                notify("Bounty", "Player and a price are needed")
+                return
+            end
+            local entry = {reason = f.reason, price = f.price}
+            if who:match("^%d+$") then entry.id = tonumber(who) else entry.user = who end
+            table.insert(K.bounties, entry)
+            saveToFile("bounties", K.bounties)
+            notify("Bounty", "Placed on " .. who .. " for " .. tostring(f.price))
+        end,
+    })
+
+    K.BountyTab:Button({
+        Title = "Remove Last Bounty",
+        Callback = function()
+            local removed = table.remove(K.bounties)
+            saveToFile("bounties", K.bounties)
+            notify("Bounty", removed and "Removed the last bounty" or "No bounties to remove")
+        end,
+    })
+
+    K.BountyTab:Button({
+        Title = "Copy Bounty JSON",
+        Desc = "Copies the list in the format the Bounty List URL expects, to paste into the file you host.",
+        Callback = function()
+            local json = EspHttp:JSONEncode(K.bounties)
+            if setclipboard then
+                setclipboard(json)
+                notify("Bounty", "Copied")
+            else
+                notify("Bounty", "setclipboard is not available here")
+            end
+        end,
+    })
+else
+    K.BountyTab:Section({ Title = "Place Bounty" })
+    K.BountyTab:Button({
+        Title = "Owner Only",
+        Desc = "Only the owner can place bounties.",
+        Callback = function()
+            notify("Bounty", "Only the owner can place bounties")
+        end,
+    })
+end
+
+-- Optimization | No Fog, No Rain, Potato Mode. Everything changed is remembered and put back when the toggle goes off.
+K.LIGHT = game:GetService("Lighting")
+K.fogOn, K.rainOn, K.potatoOn = false, false, false
+K.fogSaved = nil
+K.rainSaved = setmetatable({}, {__mode = "k"})
+K.potato = {on = false, fx = setmetatable({}, {__mode = "k"}), emit = setmetatable({}, {__mode = "k"}), shadow = setmetatable({}, {__mode = "k"})}
+
+function K.fogApply(on)
+    local L = K.LIGHT
+    if on then
+        if not K.fogSaved then
+            K.fogSaved = {start = L.FogStart, finish = L.FogEnd, atm = {}}
+            for _, a in ipairs(L:GetChildren()) do
+                if a:IsA("Atmosphere") then K.fogSaved.atm[a] = {a.Density, a.Haze} end
+            end
+        end
+        L.FogStart = 9e8
+        L.FogEnd = 1e9
+        for a in pairs(K.fogSaved.atm) do
+            a.Density = 0
+            a.Haze = 0
+        end
+    elseif K.fogSaved then
+        L.FogStart = K.fogSaved.start
+        L.FogEnd = K.fogSaved.finish
+        for a, v in pairs(K.fogSaved.atm) do
+            if a.Parent then
+                a.Density = v[1]
+                a.Haze = v[2]
+            end
+        end
+        K.fogSaved = nil
+    end
+end
+
+function K.rainMatch(name)
+    local l = tostring(name):lower()
+    return l:find("rain", 1, true) ~= nil and not l:find("terrain", 1, true) and not l:find("rainbow", 1, true)
+end
+
+function K.rainOff(d)
+    if K.rainSaved[d] ~= nil then return end
+    if d:IsA("PostEffect") or d:IsA("ParticleEmitter") or d:IsA("Beam") then
+        K.rainSaved[d] = d.Enabled
+        d.Enabled = false
+    elseif d:IsA("Sound") then
+        K.rainSaved[d] = d.Volume
+        d.Volume = 0
+    end
+end
+
+function K.rainApply(on)
+    if on then
+        for _, d in ipairs(K.LIGHT:GetChildren()) do
+            if d:IsA("PostEffect") and K.rainMatch(d.Name) then K.rainOff(d) end
+        end
+        for _, d in ipairs(workspace:GetDescendants()) do
+            if (d:IsA("ParticleEmitter") or d:IsA("Beam") or d:IsA("Sound")) and (K.rainMatch(d.Name) or (d.Parent and K.rainMatch(d.Parent.Name))) then
+                K.rainOff(d)
+            end
+        end
+    else
+        for d, v in pairs(K.rainSaved) do
+            if d.Parent then
+                if d:IsA("Sound") then d.Volume = v else d.Enabled = v end
+            end
+            K.rainSaved[d] = nil
+        end
+    end
+end
+
+K.EMIT = {"ParticleEmitter", "Trail", "Beam", "Smoke", "Fire", "Sparkles"}
+
+function K.isEmitter(d)
+    for _, c in ipairs(K.EMIT) do
+        if d:IsA(c) then return true end
+    end
+    return false
+end
+
+function K.potatoApply(on)
+    local L, P = K.LIGHT, K.potato
+    if on then
+        if not P.on then
+            P.on = true
+            P.shadows = L.GlobalShadows
+            pcall(function() P.quality = settings().Rendering.QualityLevel end)
+            pcall(function()
+                local t = workspace.Terrain
+                P.terrain = {t.Decoration, t.WaterReflectance, t.WaterWaveSize}
+            end)
+        end
+        L.GlobalShadows = false
+        pcall(function() settings().Rendering.QualityLevel = Enum.QualityLevel.Level01 end)
+        pcall(function()
+            local t = workspace.Terrain
+            t.Decoration = false
+            t.WaterReflectance = 0
+            t.WaterWaveSize = 0
+        end)
+        for _, e in ipairs(L:GetChildren()) do
+            if e:IsA("PostEffect") and P.fx[e] == nil then
+                P.fx[e] = e.Enabled
+                e.Enabled = false
+            end
+        end
+        task.spawn(function()
+            local n = 0
+            for _, d in ipairs(workspace:GetDescendants()) do
+                if not K.potatoOn then return end
+                if K.isEmitter(d) then
+                    if P.emit[d] == nil then
+                        P.emit[d] = d.Enabled
+                        d.Enabled = false
+                    end
+                elseif d:IsA("BasePart") and d.CastShadow and P.shadow[d] == nil then
+                    P.shadow[d] = true
+                    d.CastShadow = false
+                end
+                n = n + 1
+                if n % 400 == 0 then task.wait() end
+            end
+        end)
+    elseif P.on then
+        P.on = false
+        L.GlobalShadows = P.shadows
+        if P.quality then pcall(function() settings().Rendering.QualityLevel = P.quality end) end
+        if P.terrain then
+            pcall(function()
+                local t = workspace.Terrain
+                t.Decoration, t.WaterReflectance, t.WaterWaveSize = P.terrain[1], P.terrain[2], P.terrain[3]
+            end)
+        end
+        for e, v in pairs(P.fx) do
+            if e.Parent then e.Enabled = v end
+            P.fx[e] = nil
+        end
+        for d, v in pairs(P.emit) do
+            if d.Parent then d.Enabled = v end
+            P.emit[d] = nil
+        end
+        for d in pairs(P.shadow) do
+            if d.Parent then d.CastShadow = true end
+            P.shadow[d] = nil
+        end
+    end
+end
+
+track(workspace.DescendantAdded:Connect(function(d)
+    if K.unloaded then return end
+    if K.potatoOn then
+        if K.isEmitter(d) then
+            if K.potato.emit[d] == nil then
+                K.potato.emit[d] = d.Enabled
+                d.Enabled = false
+            end
+        elseif d:IsA("BasePart") and d.CastShadow and K.potato.shadow[d] == nil then
+            K.potato.shadow[d] = true
+            d.CastShadow = false
+        end
+    end
+    if K.rainOn and (d:IsA("ParticleEmitter") or d:IsA("Beam") or d:IsA("Sound")) and (K.rainMatch(d.Name) or (d.Parent and K.rainMatch(d.Parent.Name))) then
+        K.rainOff(d)
+    end
+end))
+
+task.spawn(function()
+    while not K.unloaded do
+        task.wait(1)
+        if K.fogOn then pcall(K.fogApply, true) end
+        if K.rainOn then
+            for _, d in ipairs(K.LIGHT:GetChildren()) do
+                if d:IsA("PostEffect") and K.rainMatch(d.Name) then K.rainOff(d) end
+            end
+        end
+        if K.potatoOn then
+            pcall(function() K.LIGHT.GlobalShadows = false end)
+            for _, e in ipairs(K.LIGHT:GetChildren()) do
+                if e:IsA("PostEffect") and K.potato.fx[e] == nil then
+                    K.potato.fx[e] = e.Enabled
+                    e.Enabled = false
+                end
+            end
+        end
+    end
+end)
+
+MiscTab:Section({ Title = "Optimization" })
+
+MiscTab:Toggle({
+    Title = "No Fog",
+    Desc = "Pushes the fog out of range and zeroes the atmosphere haze. Put back when turned off.",
+    Default = false,
+    Callback = function(val)
+        K.fogOn = val
+        pcall(K.fogApply, val)
+    end,
+})
+
+MiscTab:Toggle({
+    Title = "No Rain",
+    Desc = "Switches off the rain tint (GameRainLight) and any rain particles, beams and sounds. Put back when turned off.",
+    Default = false,
+    Callback = function(val)
+        K.rainOn = val
+        pcall(K.rainApply, val)
+    end,
+})
+
+MiscTab:Toggle({
+    Title = "Potato Mode",
+    Desc = "Lowest render quality, no shadows, no post effects, no particles, trails or beams, plain terrain. Put back when turned off.",
+    Default = false,
+    Callback = function(val)
+        K.potatoOn = val
+        pcall(K.potatoApply, val)
+    end,
+})
+
+task.delay(1.5, function()
+    if not K.unloaded then pcall(K.btnClampAll) end
+end)
+pcall(K.btnClampAll)
+
+-- Hit fixes | closing in at rocket speed (1.5 blocks a tick) is why the mace and spear swings went past the target: the server sees you
+-- late and far. Inside K.STRIKE_RANGE blocks the sideways speed is capped (the rocket tops out at 1.5) and the thrust stops.
+-- The Elytra Mace chain, the spear charge and Auto Mace while gliding all use it. Up and down speed is left alone.
+K.govOn = false
+K.STRIKE_RANGE = 16
+K.STRIKE_CAP = 0.9
+K.SPEAR_CAP = 1.1
+K.DIVE_LEAD = 6
+
+function K.govern(state, cap)
+    if not K.govOn then return end
+    local v = state.vel
+    local h = math.sqrt(v.X * v.X + v.Z * v.Z)
+    if h > cap then
+        local k = cap / h
+        state.vel = Vector3.new(v.X * k, v.Y, v.Z * k)
+    end
+    state.rocketTicks = 0
+end
+
+function K.governTick(state)
+    if not Cfg.AutoMace or elytraTargetId or K.triTargetId or K.esTarget then return end
+    if not state or not isAlive() or not state.gliding then return end
+    if getClosestTarget(K.STRIKE_RANGE, 360) then K.govern(state, K.STRIKE_CAP) end
+end
+
+table.insert(Controller.beforeTick, 6, K.governTick)
+
+SettingsTab:Section({ Title = "Mace and Spear Hits" })
+
+SettingsTab:Toggle({
+    Title = "Slow Down Near Target",
+    Desc = "Caps your sideways speed and stops the boost thrust close to the target, so mace and spear swings land instead of flying past. Off by default because it makes the elytra slower. Turn it on if your hits miss.",
+    Default = false,
+    Callback = function(val)
+        K.govOn = val
+    end,
+})
+
+SettingsTab:Slider({
+    Title = "Slowdown Range",
+    Desc = "Blocks from the target where your sideways speed is capped and the boost thrust stops. Elytra Mace, spear charge and Auto Mace while gliding.",
+    Step = 1,
+    Value = {Min = 8, Max = 30, Default = 16},
+    Callback = function(val)
+        K.STRIKE_RANGE = math.floor(val)
+    end,
+})
+
+SettingsTab:Slider({
+    Title = "Mace Speed Cap (tenths of a block per tick)",
+    Desc = "9 is 0.9 blocks a tick. Higher is faster but misses more.",
+    Step = 1,
+    Value = {Min = 4, Max = 15, Default = 9},
+    Callback = function(val)
+        K.STRIKE_CAP = val / 10
+    end,
+})
+
+SettingsTab:Slider({
+    Title = "Spear Speed Cap (tenths of a block per tick)",
+    Desc = "11 is 1.1 blocks a tick, used while the spear charge is held.",
+    Step = 1,
+    Value = {Min = 4, Max = 15, Default = 11},
+    Callback = function(val)
+        K.SPEAR_CAP = val / 10
+    end,
+})
+
+SettingsTab:Slider({
+    Title = "Elytra Mace Height",
+    Desc = "Blocks above the target the chain climbs to before it dives. Higher is more mace damage.",
+    Step = 1,
+    Value = {Min = 8, Max = 40, Default = 14},
+    Callback = function(val)
+        EL.height = math.floor(val)
+    end,
+})
+
+SettingsTab:Slider({
+    Title = "Auto Mace Dive Lead",
+    Desc = "Blocks past reach where a gliding Auto Mace starts the dive that takes the elytra off.",
+    Step = 1,
+    Value = {Min = 2, Max = 12, Default = 6},
+    Callback = function(val)
+        K.DIVE_LEAD = math.floor(val)
+    end,
+})
+
+-- Aimbot | moves the real camera (yaw and pitch) toward the best aim point of the player closest to your crosshair, inside the
+-- radius and the angle. Speed is the share of the gap closed each tick. Not used while a chain feature is running.
+K.aimOn = false
+K.aimRadius = 30
+K.aimSpeed = 30
+K.aimAngle = 45
+
+function K.aimTick(state)
+    if not K.aimOn or not state or not isAlive() then return end
+    if elytraTargetId or K.esTarget or K.triTargetId then return end
+    local eye = Controller.eye()
+    if not eye then return end
+    local look = Controller.look()
+    local bestAng, bestYaw, bestPitch = math.rad(K.aimAngle), nil, nil
+    for _, t in ipairs(World.targets()) do
+        if t.model and t.feet then
+            local d = (t.feet - state.pos).Magnitude
+            if d <= K.aimRadius then
+                local _, ay, ap = getBestAimPointAndAngles(eye, t)
+                local dir = CFrame.fromEulerAnglesYXZ(ap, ay, 0).LookVector
+                local ang = math.acos(math.clamp(look:Dot(dir), -1, 1))
+                if ang <= bestAng then
+                    local wall = World.blockRay(eye, dir, d, {"Solid"})
+                    if not wall or wall.dist >= d - 1.5 then
+                        bestAng, bestYaw, bestPitch = ang, ay, ap
+                    end
+                end
+            end
+        end
+    end
+    if not bestYaw then return end
+    local a = math.clamp(K.aimSpeed / 100, 0.02, 1)
+    Controller.yaw = Controller.yaw + K.headAngle(Controller.yaw, bestYaw) * a
+    Controller.pitch = math.clamp(Controller.pitch + (bestPitch - Controller.pitch) * a, -1.5, 1.5)
+end
+
+table.insert(Controller.beforeTick, 1, K.aimTick)
+
+CombatTab:Section({ Title = "Aimbot" })
+
+CombatTab:Toggle({
+    Title = "Aimbot",
+    Desc = "Turns your camera toward the player closest to your crosshair, inside the radius and angle below.",
+    Default = false,
+    Callback = function(val)
+        K.aimOn = val
+    end,
+})
+
+CombatTab:Slider({
+    Title = "Aimbot Radius",
+    Desc = "Blocks. Players farther than this are ignored.",
+    Step = 1,
+    Value = {Min = 5, Max = 120, Default = 30},
+    Callback = function(val)
+        K.aimRadius = math.floor(val)
+    end,
+})
+
+CombatTab:Slider({
+    Title = "Aimbot Speed",
+    Desc = "How much of the gap to the player is closed each tick. 100 snaps, low is smooth.",
+    Step = 1,
+    Value = {Min = 1, Max = 100, Default = 30},
+    Callback = function(val)
+        K.aimSpeed = math.floor(val)
+    end,
+})
+
+CombatTab:Slider({
+    Title = "Aimbot Angle",
+    Desc = "Degrees. A player must be within this angle of your crosshair to be targeted.",
+    Step = 1,
+    Value = {Min = 5, Max = 180, Default = 45},
+    Callback = function(val)
+        K.aimAngle = math.floor(val)
+    end,
+})
+
+-- Lunge FX | the game's own lunge sound plays when the LUNGE button fires, and K.lungeBoost adds sideways speed along your look
+K.lungeSoundOn = true
+K.lungeSoundId = 140365441301368
+K.lungeBoost = 0
+
+function K.lungeFx()
+    if K.lungeSoundOn then
+        local snd = Instance.new("Sound")
+        snd.SoundId = "rbxassetid://" .. K.lungeSoundId
+        snd.Volume = 1
+        snd.Parent = game:GetService("SoundService")
+        snd:Play()
+        game:GetService("Debris"):AddItem(snd, 4)
+    end
+    if K.lungeBoost > 0 then
+        local st = Controller.state
+        if st then
+            local yaw = Controller.yaw
+            st.vel = st.vel + Vector3.new(-math.sin(yaw), 0, -math.cos(yaw)) * K.lungeBoost
+        end
+    end
+end
+
+SettingsTab:Section({ Title = "Lunge Sound and Speed" })
+
+SettingsTab:Toggle({
+    Title = "Lunge Sound",
+    Desc = "Plays the whoosh when the LUNGE button fires.",
+    Default = true,
+    Callback = function(val)
+        K.lungeSoundOn = val
+    end,
+})
+
+SettingsTab:Slider({
+    Title = "Lunge Speed Boost (tenths of a block per tick)",
+    Desc = "Extra forward speed on top of the game's own lunge. 0 is off, 10 adds a full block a tick.",
+    Step = 1,
+    Value = {Min = 0, Max = 20, Default = 0},
+    Callback = function(val)
+        K.lungeBoost = val / 10
+    end,
+})
+
+-- Small Hitbox | the state packet carries spin, and the shared Physics.height uses the short glide height whenever spin is above
+-- zero, so you walk normally while the hitbox stays the glide size. Only the packet is changed, your own camera and eye are not.
+K.smallHit = false
+
+SettingsTab:Section({ Title = "Small Hitbox" })
+
+SettingsTab:Toggle({
+    Title = "Small Hitbox",
+    Desc = "Keeps your hitbox at the short glide size while you walk normally. Others may see the spin pose.",
+    Default = false,
+    Callback = function(val)
+        K.smallHit = val
+    end,
+})
+
+-- Wanted on ESP | a player on the bounty list gets a red WANTED line under their ESP name with the price and reason
+function K.bountyOfPlayer(plr)
+    for _, b in ipairs(K.bountyList()) do
+        if K.bountyMatchPlayer(b, plr) then return b end
+    end
+    return nil
+end
+
+function K.richSafe(text)
+    text = tostring(text):gsub("&", "&amp;")
+    text = text:gsub("<", "&lt;")
+    return (text:gsub(">", "&gt;"))
+end
+
+task.spawn(function()
+    while not K.unloaded do
+        for plr, parts in pairs(espParts) do
+            local label = parts.wantedLabel
+            if label and label.Parent then
+                local b = K.bountyOfPlayer(plr)
+                local text = ""
+                if b then
+                    text = '<font color="#ff3030">WANTED</font> ' .. K.richSafe(b.price) .. ' | ' .. K.richSafe(b.reason)
+                end
+                if label.Text ~= text then label.Text = text end
+            end
+        end
+        task.wait(1)
+    end
+end)
+
+-- Walk Speed | scales your sideways speed a little each tick while you walk on the ground, tuned for the usual ground friction so
+-- 200 percent lands near double the normal pace. Capped at K.WALK_CAP blocks a tick. 100 is off.
+K.walkPct = 100
+K.WALK_CAP = 0.9
+
+function K.walkTick(state)
+    if K.walkPct <= 100 or not state or not isAlive() then return end
+    if not state.onGround or state.flying or state.gliding or (state.spinTicks or 0) > 0 then return end
+    local v = state.vel
+    local h = math.sqrt(v.X * v.X + v.Z * v.Z)
+    if h < 0.02 then return end
+    local g = (1 - 0.454 / (K.walkPct / 100)) / 0.546
+    local nh = math.min(h * g, K.WALK_CAP)
+    if nh > h then
+        local k = nh / h
+        state.vel = Vector3.new(v.X * k, v.Y, v.Z * k)
+    end
+end
+
+table.insert(Controller.beforeTick, 7, K.walkTick)
+
+MainTab:Slider({
+    Title = "Walk Speed (percent)",
+    Desc = "Faster walking on the ground. 100 is normal and off, 200 is about double. The server may pull you back if it is set too high.",
+    Step = 5,
+    Value = {Min = 100, Max = 300, Default = 100},
+    Callback = function(val)
+        K.walkPct = val
     end,
 })
 
@@ -5476,9 +6397,12 @@ function K.wskinApply()
     end
 end
 
--- Skin changer | puts a texture on your Skin_ mesh parts and sets the Skin attribute the first person arm reads. Client only.
+-- Skin changer | clones the game's own SurfaceAppearance for the skin (Assets.Skins.SkinLooks or BotLooks) into your Skin_ mesh
+-- parts, the way the game skins a rig, and sets the Skin attribute the first person arm reads. Client only. A TextureID on
+-- those meshes came out black, the game paints them with a SurfaceAppearance.
 K.skinOn = false
-K.skinTex = nil
+K.skinSA = nil
+K.skinKey = nil
 K.skinAttr = nil
 K.skinSlim = false
 K.skinStore = setmetatable({}, {__mode = "k"})
@@ -5489,7 +6413,9 @@ K.skinSlimOrig = nil
 function K.skinRestore(char)
     for part, saved in pairs(K.skinStore) do
         if part.Parent then
-            part.TextureID = saved.tid
+            for _, c in ipairs(part:GetChildren()) do
+                if c:IsA("SurfaceAppearance") and c:GetAttribute("ManeSkin") then c:Destroy() end
+            end
             if saved.sa and not saved.sa.Parent then saved.sa.Parent = part end
         end
         K.skinStore[part] = nil
@@ -5504,7 +6430,7 @@ end
 function K.skinApply()
     local char = LP.Character
     if not char then return end
-    if not (K.skinOn and K.skinTex) then
+    if not (K.skinOn and K.skinSA) then
         if next(K.skinStore) ~= nil or K.skinAttrSaved then K.skinRestore(char) end
         return
     end
@@ -5521,15 +6447,23 @@ function K.skinApply()
         if d:IsA("MeshPart") and d.Name:match("^Skin_") then
             local saved = K.skinStore[d]
             if not saved then
-                saved = {tid = d.TextureID}
+                saved = {}
                 K.skinStore[d] = saved
             end
-            local sa = d:FindFirstChildOfClass("SurfaceAppearance")
-            if sa then
-                saved.sa = sa
-                sa.Parent = nil
+            local cur = d:FindFirstChildOfClass("SurfaceAppearance")
+            if not (cur and cur:GetAttribute("ManeSkin") == K.skinKey) then
+                if cur then
+                    if cur:GetAttribute("ManeSkin") then
+                        cur:Destroy()
+                    else
+                        saved.sa = cur
+                        cur.Parent = nil
+                    end
+                end
+                local clone = K.skinSA:Clone()
+                clone:SetAttribute("ManeSkin", K.skinKey)
+                clone.Parent = d
             end
-            if d.TextureID ~= K.skinTex then d.TextureID = K.skinTex end
         end
     end
 end
@@ -5631,25 +6565,28 @@ VisualTab:Dropdown({
 VisualTab:Section({ Title = "Skin Changer (only you see it)" })
 
 K.skinNames = {}
+K.skinSource = {}
 K.skinData = nil
 do
     local okSk, SkinsMod = pcall(resolveModule, Shared, "Data.Cosmetics.Skins")
-    if okSk and type(SkinsMod) == "table" then
-        K.skinData = SkinsMod
-        for name, v in pairs(SkinsMod) do
-            if type(v) == "table" and v.tex then table.insert(K.skinNames, name) end
+    if okSk and type(SkinsMod) == "table" then K.skinData = SkinsMod end
+    local assets = Shared:FindFirstChild("Assets")
+    local skins = assets and assets:FindFirstChild("Skins")
+    if skins then
+        for _, folderName in ipairs({"SkinLooks", "BotLooks"}) do
+            local f = skins:FindFirstChild(folderName)
+            if f then
+                for _, sa in ipairs(f:GetChildren()) do
+                    if sa:IsA("SurfaceAppearance") and not K.skinSource[sa.Name] then
+                        K.skinSource[sa.Name] = sa
+                        table.insert(K.skinNames, sa.Name)
+                    end
+                end
+            end
         end
-        table.sort(K.skinNames, function(a, b) return a:lower() < b:lower() end)
     end
+    table.sort(K.skinNames, function(x, y) return x:lower() < y:lower() end)
 end
-
-task.spawn(function()
-    local urls = {}
-    for _, v in pairs(K.skinData or {}) do
-        if type(v) == "table" and v.tex then table.insert(urls, v.tex) end
-    end
-    if #urls > 0 then pcall(function() game:GetService("ContentProvider"):PreloadAsync(urls) end) end
-end)
 
 VisualTab:Toggle({
     Title = "Skin Changer",
@@ -5664,16 +6601,17 @@ VisualTab:Toggle({
 if #K.skinNames > 0 then
     VisualTab:Dropdown({
         Title = "Skin",
-        Desc = "Every skin the game ships.",
+        Desc = "Every skin the game ships, player and bot skins.",
         Values = K.skinNames,
         Value = K.skinNames[1],
         Callback = function(val)
-            local v = K.skinData and K.skinData[val]
-            if type(v) == "table" and v.tex then
-                K.skinTex = v.tex
-                K.skinAttr = val
-                K.skinSlim = v.slim == true
-            end
+            local sa = K.skinSource[val]
+            if not sa then return end
+            K.skinSA = sa
+            K.skinKey = val
+            local d = K.skinData and K.skinData[val]
+            K.skinAttr = type(d) == "table" and val or nil
+            K.skinSlim = type(d) == "table" and d.slim == true
             pcall(K.skinApply)
         end,
     })
@@ -5687,7 +6625,10 @@ VisualTab:Input({
     Callback = function(text)
         local digits = tostring(text or ""):match("%d+")
         if digits then
-            K.skinTex = "rbxassetid://" .. digits
+            local sa = Instance.new("SurfaceAppearance")
+            sa.ColorMap = "rbxassetid://" .. digits
+            K.skinSA = sa
+            K.skinKey = "custom:" .. digits
             K.skinAttr = nil
             pcall(K.skinApply)
         end
@@ -5951,6 +6892,12 @@ unloadManeClient = function()
     if World.targets == K.targetsHook then World.targets = K.targetsOrig end
     if K.esStop then K.esStop(nil) end
     if K.triStop then K.triStop(nil) end
+    K.aimOn = false
+    K.smallHit = false
+    K.srvOn = false
+    pcall(K.fogApply, false)
+    pcall(K.rainApply, false)
+    pcall(K.potatoApply, false)
     if K.flyOn then pcall(K.flySet, false) end
     K.boostOn = false
     if K.flyGui then K.flyGui:Destroy() end
@@ -5972,7 +6919,7 @@ unloadManeClient = function()
     connections = {}
     for _, list in ipairs({Controller.beforeTick, Controller.onTick}) do
         for i = #list, 1, -1 do
-            if list[i] == onPreTick or list[i] == onPostTick or list[i] == onShieldTick or list[i] == onElytraChainTick or list[i] == onXbowTick or list[i] == onTotemTick or list[i] == AUTO.pearl or list[i] == AUTO.gapple or list[i] == AUTO.web or list[i] == AUTO.catch or list[i] == K.breachTick or list[i] == K.breachArm or list[i] == K.potionAimTick or list[i] == K.hitboxAssist or list[i] == K.triggerTick or list[i] == K.mwcTick or list[i] == K.esTick or list[i] == K.flyTick or list[i] == K.boostTick or list[i] == K.triTick or list[i] == K.kfxTick or list[i] == AUTO.escape or list[i] == AURA.tick then table.remove(list, i) end
+            if list[i] == onPreTick or list[i] == onPostTick or list[i] == onShieldTick or list[i] == onElytraChainTick or list[i] == onXbowTick or list[i] == onTotemTick or list[i] == AUTO.pearl or list[i] == AUTO.gapple or list[i] == AUTO.web or list[i] == AUTO.catch or list[i] == K.breachTick or list[i] == K.breachArm or list[i] == K.potionAimTick or list[i] == K.hitboxAssist or list[i] == K.triggerTick or list[i] == K.mwcTick or list[i] == K.esTick or list[i] == K.walkTick or list[i] == K.aimTick or list[i] == K.governTick or list[i] == K.flyTick or list[i] == K.boostTick or list[i] == K.triTick or list[i] == K.kfxTick or list[i] == AUTO.escape or list[i] == AURA.tick then table.remove(list, i) end
         end
     end
     stopElytraChain()
