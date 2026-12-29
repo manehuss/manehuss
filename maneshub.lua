@@ -1,7 +1,7 @@
 local CoreGui = game:GetService("CoreGui")
 local Players = game:GetService("Players")
 
-local DISCORD_LINK = "https://discord.gg"
+local DISCORD_LINK = "https://discord.gg/T6YvxfarVw"
 local WARNING_TEXT = "this loadstring doesn't exist anymore, goto discord and get the new one and got scripts channel" .. DISCORD_LINK
 
 local parentGui = (gethui and gethui()) or CoreGui
